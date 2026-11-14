@@ -13,8 +13,6 @@ Fake load phases: ``cache_build`` (first load per cache dir only), ``loading``, 
 ``DRAWBRIDGE_FAKE_UNCLEAN_STOP=1`` exits without the close marker.
 """
 
-from __future__ import annotations
-
 import argparse
 import asyncio
 import base64
@@ -30,6 +28,9 @@ import uuid
 import wave
 import zlib
 from pathlib import Path
+
+from fastapi import File, Form, Request, UploadFile
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 
 from . import Runner, env_cards, fake_sleep
 
@@ -102,9 +103,6 @@ def _fake_tool_call(tools: list[dict], user: str) -> str | None:
 
 
 def build_chat(r: Runner, model_names: list[str]) -> None:
-    from fastapi import Request
-    from fastapi.responses import JSONResponse, StreamingResponse
-
     def reply_for(body: dict) -> tuple[str, str | None]:
         msgs = body.get("messages", [])
         user = _last_user_text(msgs)
@@ -191,9 +189,6 @@ def sine_wav(seconds: float, rate: int = 24000, freq: float = 440.0) -> bytes:
 
 
 def build_tts(r: Runner) -> None:
-    from fastapi import Request
-    from fastapi.responses import JSONResponse, Response
-
     @r.app.post("/v1/audio/speech")
     async def speech(request: Request):
         body = await request.json()
@@ -212,9 +207,6 @@ def build_tts(r: Runner) -> None:
 
 # ------------------------------------------------------------------------------------------------ stt
 def build_stt(r: Runner) -> None:
-    from fastapi import File, Form, UploadFile
-    from fastapi.responses import PlainTextResponse
-
     @r.app.post("/v1/audio/transcriptions")
     async def transcribe(file: UploadFile = File(...), model: str = Form(""), response_format: str = Form("json"),
                          language: str | None = Form(None)):
@@ -254,9 +246,6 @@ def placeholder_png(w: int, h: int, prompt: str, seed: int) -> bytes:
 
 
 def build_image(r: Runner, sizes: list[str]) -> None:
-    from fastapi import Request
-    from fastapi.responses import JSONResponse
-
     @r.app.post("/v1/images/generations")
     async def gen(request: Request):
         body = await request.json()

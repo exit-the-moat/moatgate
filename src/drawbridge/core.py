@@ -70,6 +70,8 @@ class Core:
         """SIGTERM handling like a plan switch: drain, stop every runner cleanly, then exit (plan section 7c)."""
         await self.controller.stop_all("shutdown")
         await self.downloads.shutdown()
+        if self.gateway:
+            await self.gateway.aclose()
         if self.updater:
             await self.updater.shutdown()
         await self.supervisor.aclose()

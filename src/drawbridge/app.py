@@ -68,7 +68,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str):
-        if path.startswith(("api/", "v1/", "openai/", "anthropic/")):
+        if path.startswith(("api/", "v1/", "openai/", "anthropic/", "outputs/")):
             return JSONResponse({"detail": "not found"}, status_code=404)
         f = (static / path).resolve()
         if path and f.is_file() and static.resolve() in f.parents:

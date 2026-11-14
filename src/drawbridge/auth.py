@@ -41,6 +41,7 @@ class Principal:
     modalities: list[str] | None = None
     claude_aliases: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "map": {}})
     rate_limit_rpm: int | None = None
+    scopes: dict[str, Any] = field(default_factory=dict)
 
     def allows_model(self, name: str, modality: str | None = None) -> bool:
         if self.is_admin:
@@ -187,7 +188,7 @@ class AuthStore:
         return Principal(
             kind="key", name=r["name"], key_id=kid, via="key", is_admin=bool(scopes.get("admin")),
             models=scopes.get("models"), modalities=scopes.get("modalities"),
-            claude_aliases=json.loads(r["claude_aliases"]), rate_limit_rpm=r["rate_limit_rpm"])
+            claude_aliases=json.loads(r["claude_aliases"]), rate_limit_rpm=r["rate_limit_rpm"], scopes=scopes)
 
     def check_rate(self, p: Principal) -> None:
         """Per-key requests/minute limit (in memory, sliding window)."""
