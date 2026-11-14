@@ -1,7 +1,7 @@
 # Moatgate status (14 Nov 2026, phase 1b: core in fake mode)
 
-Renamed from Drawbridge on 14 Nov (DECISIONS D-30). The local folders and GitHub repo names still say `drawbridge*`
-until the repos are renamed; the content already says Moatgate.
+Renamed from Drawbridge on 14 Nov (DECISIONS D-30): GitHub repos, local folders and the signing key folder
+(`%USERPROFILE%\.moatgate\index-signing\`) all use the new name.
 
 ## What works (fake mode, no cards)
 
