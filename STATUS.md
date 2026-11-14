@@ -77,6 +77,23 @@ Port 8090 is free; `/dev/tenstorrent/0` and `/1` are `crw-rw-rw- root:root` (ude
 no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2 is installed; whether its Quadlet
 accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallback `PodmanArgs=--stop-timeout 150`).
 
+## Phase 0 desk checks (14 Nov, reading only) -> docs/phase0.md
+
+- tt-metal **v0.82.0 is not final** (no tag; rc2 from 5 Nov), so the rule picks **v0.81.1** (released 23 Oct). Its
+  model code has `models/demos/blackhole/qwen36` and `models/tt_dit` (qwenimage).
+- **vLLM**: the DFlash2 server imports vLLM (`vllm_tt_plugin` mesh open, `qwen36_vllm.py` subclasses vLLM types);
+  Drama 3, Qwen-Image and Whisper don't. Decide in phase 1a: keep vLLM in the card image or decouple df_server.
+- **Build**: Ubuntu 22.04, Python 3.10, g++-12, CMake 3.24-4.2, C++20, SFPI, OpenMPI 5.0.7; documented for Blackhole
+  with tt-kmd >= 2.8.0 and firmware 19.8.1 (the server runs 2.11.0 / 19.15.0: to verify on cards). A release image
+  `ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:v0.81.1` exists.
+
+## Whisper plugin 1.1.0 (14 Nov, CPU, this PC)
+
+Real faster-whisper runner (large-v3 + base topologies), downloads through the real download manager (licence
+acceptance, pinned revision, sha256 check), formats, language detection, streaming. RTF on a desktop i9-13900F (not the
+server): base 0.057 (4 threads), large-v3 0.80 (8 threads); see the plugin's results/. Run Moatgate in real mode
+without cards (`MOATGATE_FAKE=0`) to use it; the runner needs faster-whisper and PyAV < 16 in Moatgate's Python.
+
 ## Index key (14 Nov)
 
 Real minisign key pair generated with Moatgate's own code (key id B36BBD3104EF4DD4). Public key in
