@@ -56,7 +56,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/health")
     async def health():
         core = app.state.core
-        return {"status": "ok", "version": __version__, "fake": settings.fake, "plugin_api": core.plugin_api,
+        return {"status": "ok", "version": core.updater.version, "fake": settings.fake, "plugin_api": core.plugin_api,
                 "switching": core.controller.busy if core.controller else False}
 
     from .api import session

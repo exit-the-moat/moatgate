@@ -1,0 +1,135 @@
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import pytest
+
+from drawbridge.minisign import MinisignError, generate_test_keypair, load_public_key, sign, verify
+from drawbridge.store.fetch import FetchError, fetch_git, tree_hash_dir, tree_hash_git
+
+from conftest import FIXTURES
+from helpers import CHAT1, apply, download_all
+
+
+def test_minisign_roundtrip_and_tamper():
+    pub, sec = generate_test_keypair()
+    k = load_public_key(pub)
+    sig = sign(b"hello", sec, "timestamp:1")
+    assert verify(b"hello", sig, [k]) == "timestamp:1"
+    with pytest.raises(MinisignError):
+        verify(b"hellO", sig, [k])
+    other = load_public_key(generate_test_keypair()[0])
+    with pytest.raises(MinisignError, match="unknown key"):
+        verify(b"hello", sig, [other])
+    lines = sig.splitlines()
+    lines[2] = "trusted comment: timestamp:2"  # tampered trusted comment -> global signature fails
+    with pytest.raises(MinisignError):
+        verify(b"hello", "\n".join(lines), [k])
+    legacy = sign(b"x", sec, prehash=False)  # legacy 'Ed' signatures verify too
+    assert verify(b"x", legacy, [k])
+
+
+def test_git_fetch_and_tree_hash(tmp_path):
+    src = tmp_path / "repo"
+    src.mkdir()
+    (src / "drawbridge.yaml").write_bytes(b"id: x\n")  # bytes: no CRLF conversion on Windows
+    (src / "a.txt").write_bytes(b"a\n")
+    g = lambda *a: subprocess.run(["git", *a], cwd=src, check=True, capture_output=True)  # noqa: E731
+    g("init", "-q")
+    g("-c", "user.email=t@example.invalid", "-c", "user.name=t", "add", ".")
+    g("-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "x")
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True).stdout.strip()
+    th = tree_hash_git(src, commit)
+    assert th == tree_hash_dir(src)  # same definition for a folder and a commit
+    f = fetch_git(str(src), commit, tmp_path / "out", th)
+    assert f.verified and (f.path / "a.txt").read_text() == "a\n"
+    with pytest.raises(FetchError, match="tree hash mismatch"):
+        fetch_git(str(src), commit, tmp_path / "out2", "0" * 64)
+
+
+def test_store_browse_fit_review_install(client, admin):
+    r = client.post("/api/store/refresh", headers=admin).json()
+    assert r["official"]["error"] is None and r["official"]["plugins"] == 2
+    data = client.get("/api/store", headers=admin).json()["data"]
+    by = {d["id"]: d for d in data}
+    assert by["fake-echo"]["fit"]["status"] == "fits_now" and by["fake-echo"]["latest"]["version"] == "1.1.0"
+    big = by["big-moe"]["fit"]
+    assert big["status"] == "no" and any("needs 4 cards" in r for r in big["topologies"][0]["reasons"])
+    fits = client.get("/api/store?fits_only=true", headers=admin).json()["data"]
+    assert [d["id"] for d in fits] == ["fake-echo"]
+    m = client.get("/api/store/matrix", headers=admin).json()["data"]
+    assert {row["id"] for row in m} == {"fake-echo", "big-moe"}
+    rv = client.get("/api/store/fake-echo/review", headers=admin).json()
+    assert rv["build_sh"].startswith("#!/bin/sh") and "1.1.0" in rv["changelog"]
+    assert rv["trust"] == "community" and "trusting its authors" in rv["trust_note"]
+    assert any("NOT verified" in n for n in rv["notes"])  # fake mode copy, said plainly
+    assert client.post("/api/store/fake-echo/install", json={}, headers=admin).status_code == 400
+    r = client.post("/api/store/fake-echo/install", json={"approve": True}, headers=admin).json()
+    assert r["active"] and r["selftest"]["ok"], r
+    pl = {p["id"]: p for p in client.get("/api/plugins", headers=admin).json()["data"]}
+    assert pl["fake-echo"]["source"] == "installed" and pl["fake-echo"]["trust"] == "community"
+    assert client.get("/api/store/fake-echo/review?version=1.0.0", headers=admin).status_code == 400  # yanked
+    # the installed plugin can serve
+    s = apply(client, admin, [{"plugin": "fake-echo", "topology": "cpu", "cards": []}])
+    assert s["state"] == "done"
+    assert client.delete("/api/plugins/fake-echo", headers=admin).status_code == 409  # in the active plan
+    apply(client, admin, [])
+    r = client.delete("/api/plugins/fake-echo?caches=true", headers=admin).json()
+    assert r["code"] is True
+    assert "fake-echo" not in {p["id"] for p in client.get("/api/plugins", headers=admin).json()["data"]}
+
+
+def test_index_signature_refused(client, admin, tmp_path):
+    bad = tmp_path / "idx"
+    bad.mkdir()
+    raw = (FIXTURES / "index" / "index.json").read_bytes()
+    (bad / "index.json").write_bytes(raw.replace(b"fake-echo", b"evil-echo"))
+    (bad / "index.json.minisig").write_text((FIXTURES / "index" / "index.json.minisig").read_text())
+    st = client.app.state.core.store
+    st.index.sources[0].url = str(bad)
+    r = st.refresh()
+    assert "does not verify" in r["official"]["error"]
+
+
+def test_updater_flow_with_fake_helper(client, admin):
+    client.post("/api/store/refresh", headers=admin)
+    download_all(client, admin)
+    apply(client, admin, [CHAT1])
+    u = client.get("/api/updates", headers=admin).json()
+    assert u["helper"]["engine"] == "fake"
+    assert [r["version"] for r in u["available"]] == ["0.2.1-bad", "0.2.0"]
+    bad = u["available"][0]
+    assert bad["impact"]["incompatible_plugins"] == []
+    assert u["manual_commands"]["docker"]
+    r = client.post("/api/updates/apply", json={"version": "0.2.1-bad", "reapply_plan": False}, headers=admin)
+    assert r.status_code == 202
+    for _ in range(200):
+        st = client.get("/api/updates", headers=admin).json()["state"]
+        if st["phase"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert st["result"]["status"] == "rolled_back"
+    assert Path(st["backup"], "drawbridge.sqlite").is_file()
+    assert client.get("/api/instances", headers=admin).json()["data"] == []  # drained + stopped cleanly first
+    r = client.post("/api/updates/apply", json={"version": "0.2.0", "reapply_plan": True}, headers=admin)
+    for _ in range(400):
+        st = client.get("/api/updates", headers=admin).json()["state"]
+        if st["phase"] in ("done", "failed"):
+            break
+        time.sleep(0.05)
+    assert st["result"]["status"] == "updated"
+    assert client.get("/api/health").json()["version"] == "0.2.0"
+    assert client.post("/api/updates/apply", json={"version": "9.9.9"}, headers=admin).status_code == 404
+
+
+def test_voices_need_consent(client, admin):
+    from drawbridge_runner.fakes import sine_wav
+    wav = sine_wav(0.2)
+    r = client.post("/api/voices", files={"file": ("v.wav", wav, "audio/wav")},
+                    data={"transcript": "hello", "name": "Test Voice"}, headers=admin)
+    assert r.status_code == 400
+    r = client.post("/api/voices", files={"file": ("v.wav", wav, "audio/wav")},
+                    data={"transcript": "hello", "name": "Test Voice", "consent": "true"}, headers=admin)
+    assert r.status_code == 201
+    assert len(client.get("/api/voices", headers=admin).json()["data"]) == 1

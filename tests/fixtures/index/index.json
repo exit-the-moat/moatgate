@@ -1,0 +1,109 @@
+{
+  "schema": 1,
+  "generated": "fixture",
+  "plugins": [
+    {
+      "id": "fake-echo",
+      "name": "Fake echo chat",
+      "summary": "store fixture",
+      "modality": "chat",
+      "repo": "https://example.invalid/drawbridge-plugin-fake-echo",
+      "maintainer": "tests",
+      "trust": "community",
+      "code_licence": "Apache-2.0",
+      "models": [],
+      "releases": [
+        {
+          "version": "1.1.0",
+          "tag": "v1.1.0",
+          "commit": null,
+          "tree_sha256": "4373690e7a767b47551da179800f8b561ce6c066f65d8105d2a2f3774e52af24",
+          "manifest_sha256": "bade8d5e626121cbfe66a6b431f5f168eb7ad037be4425b787b02f8b7fd8d10d",
+          "plugin_api": 1,
+          "drawbridge": ">=0.1",
+          "runtime": "none",
+          "boards": [],
+          "topologies": [
+            {
+              "name": "1card",
+              "cards": 1,
+              "card_dram_gb": "unmeasured",
+              "host_ram_gb": "unmeasured"
+            },
+            {
+              "name": "cpu",
+              "cards": 0,
+              "host_ram_gb": 1
+            }
+          ],
+          "artifacts": [],
+          "yanked": false
+        },
+        {
+          "version": "1.0.0",
+          "commit": null,
+          "plugin_api": 1,
+          "topologies": [],
+          "yanked": true
+        }
+      ]
+    },
+    {
+      "id": "big-moe",
+      "name": "Big MoE (fixture)",
+      "summary": "needs 4 linked cards",
+      "modality": "chat",
+      "repo": "https://example.invalid/big",
+      "maintainer": "tests",
+      "trust": "experimental",
+      "models": [
+        {
+          "repo": "test-org/big",
+          "size_gb": 300,
+          "licence": "test"
+        }
+      ],
+      "releases": [
+        {
+          "version": "0.1.0",
+          "commit": null,
+          "plugin_api": 1,
+          "boards": [
+            "p150a"
+          ],
+          "topologies": [
+            {
+              "name": "4card",
+              "cards": 4,
+              "links": "required",
+              "host_ram_gb": 200
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "boards": {
+    "p150a": {
+      "usable_dram_gb": 33.9,
+      "source": "Episode 0 measurement"
+    }
+  },
+  "releases": [
+    {
+      "version": "0.2.0",
+      "image_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "plugin_api_min": 0,
+      "plugin_api_max": 1,
+      "changelog_url": "https://example.invalid/changelog",
+      "date": "2026-11-20"
+    },
+    {
+      "version": "0.2.1-bad",
+      "image_digest": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "plugin_api_min": 1,
+      "plugin_api_max": 2,
+      "date": "2026-11-21"
+    }
+  ]
+}

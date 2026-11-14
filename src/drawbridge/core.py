@@ -33,8 +33,10 @@ class Core:
         self.controller = Controller(settings, db, self.registry, self.supervisor, self.inventory,
                                      self.downloads.weights_ready)
         self.gateway = None
-        self.store = None
-        self.updater = None
+        from .store.plugin_store import PluginStore
+        from .store.updater import Updater
+        self.store = PluginStore(settings, db, self.registry, self.supervisor, self)
+        self.updater = Updater(self)
 
     def inventory(self) -> Inventory:
         if self._inventory is None:
@@ -50,21 +52,16 @@ class Core:
     def mount(self, app: FastAPI) -> None:
         from .api import manage
         app.include_router(manage.router)
-        try:
-            from .gateway import routes as gw
-            gw.mount(app, self)
-        except ImportError:
-            pass
-        try:
-            from .api import plugins_api
-            app.include_router(plugins_api.router)
-        except ImportError:
-            pass
+        from .gateway import routes as gw
+        gw.mount(app, self)
+        from .api import plugins_api
+        app.include_router(plugins_api.router)
 
     async def start(self) -> None:
         log.info("drawbridge started (fake=%s, %d plugin(s))", self.settings.fake, len(self.registry.plugins))
-        if self.updater:
-            await self.updater.start()
+        import asyncio
+        asyncio.get_running_loop().run_in_executor(None, self.store.refresh)  # verify the index in the background
+        await self.updater.start()
 
     async def shutdown(self) -> None:
         """SIGTERM handling like a plan switch: drain, stop every runner cleanly, then exit (plan section 7c)."""
@@ -72,6 +69,5 @@ class Core:
         await self.downloads.shutdown()
         if self.gateway:
             await self.gateway.aclose()
-        if self.updater:
-            await self.updater.shutdown()
+        await self.updater.shutdown()
         await self.supervisor.aclose()
