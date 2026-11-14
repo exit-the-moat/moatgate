@@ -24,7 +24,8 @@ HealthTimeout=5s
 HealthRetries=4
 HealthStartPeriod=60s
 Notify=healthy
-# Clean mesh close needs time (serve.sh waits 120 s). StopTimeout= is supported by podman 5.8.2 (the server).
+# Clean mesh close needs time (serve.sh waits 120 s). To verify on the server (podman 5.8.2): that Quadlet accepts
+# StopTimeout=; if it does not, use PodmanArgs=--stop-timeout 150 instead.
 StopTimeout=150
 
 [Service]

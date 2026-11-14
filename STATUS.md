@@ -71,8 +71,8 @@ Index repo: `.venv\Scripts\python tools/index_tools.py validate|build|verify`, `
 ## Server facts (checked read-only by the main session, 14 Nov)
 
 Port 8090 is free; `/dev/tenstorrent/0` and `/1` are `crw-rw-rw- root:root` (udev `MODE="0666"`), so device access needs
-no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2, whose Quadlet supports
-`StopTimeout=`.
+no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2 is installed; whether its Quadlet
+accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallback `PodmanArgs=--stop-timeout 150`).
 
 ## Open questions
 
