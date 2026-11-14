@@ -1,0 +1,44 @@
+name: ci
+on: [push, pull_request]
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e ".[test]"
+      - name: Unit, API and SDK tests (fake mode; official openai + anthropic SDKs)
+        run: pytest -q
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - run: npm ci --no-audit --no-fund
+        working-directory: web
+      - run: npm run build
+        working-directory: web
+  docker-fake:
+    runs-on: ubuntu-latest
+    needs: [python, web]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the fake-mode image and start it with Compose
+        run: docker compose -f deploy/docker/compose.fake.yaml up -d --build --wait
+      - name: Health and model listing through the container
+        run: |
+          curl -fsS http://127.0.0.1:8090/api/health
+          curl -fsS -c cj -H 'content-type: application/json' -d '{"password":"ci-admin-password"}' http://127.0.0.1:8090/api/auth/login
+          curl -fsS -b cj http://127.0.0.1:8090/api/state > /dev/null
+          curl -fsS -b cj http://127.0.0.1:8090/ | grep -q '<div id="root">'
+      - name: Logs
+        if: always()
+        run: docker compose -f deploy/docker/compose.fake.yaml logs --tail 200
+      - run: docker compose -f deploy/docker/compose.fake.yaml down -v

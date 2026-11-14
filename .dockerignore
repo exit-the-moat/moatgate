@@ -1,0 +1,9 @@
+.venv
+.data
+.git
+**/__pycache__
+**/node_modules
+web/dist
+src/drawbridge/static
+.pytest_cache
+*.log

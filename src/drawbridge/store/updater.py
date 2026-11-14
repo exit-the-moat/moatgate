@@ -172,7 +172,7 @@ class Updater:
             # the helper refuses before restarting) we see the result here.
             for _ in range(3600):
                 r = self.last_result()
-                if r and r.get("id") == rid:
+                if r and r.get("id") == rid and r.get("status") != "switching":
                     self.state.update(phase="done" if r["status"] in ("updated", "rolled_back") else "failed",
                                       result=r)
                     self.core.db.event("update.result", r)

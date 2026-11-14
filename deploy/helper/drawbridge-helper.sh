@@ -1,0 +1,173 @@
+#!/usr/bin/env bash
+# drawbridge-helper: the host side of Drawbridge's self-update (plan sections 7b and 7c).
+#
+# Drawbridge (in the container) writes   $DATA/control/update-request   (JSON: id, action, version, digest, backup)
+# this helper answers in                 $DATA/control/update-result    (JSON: id, status, version, detail, log_tail)
+# and announces itself in                $DATA/control/helper.json      (JSON: engine, version, heartbeat)
+#
+# Steps: verify the digest against the minisign-signed index (releases list) -> remember the previous image ->
+# check the backup exists -> pull -> switch -> health check (healthy + /api/health reports the version) ->
+# on failure roll back (previous image + DB backup). The container never gets an engine socket.
+#
+# Usage:  drawbridge-helper.sh --engine podman|docker|fake --data /path/to/data [--once]
+#         [--compose-dir /opt/drawbridge] [--unit drawbridge] [--pubkey /etc/drawbridge/index.pub]
+#         [--index-url https://.../]   (where index.json + index.json.minisig live)
+# Run by the systemd path unit (drawbridge-helper.path) whenever update-request appears.
+# `--engine fake` changes nothing on the host; it exists to test the request/result protocol.
+set -euo pipefail
+
+ENGINE=""; DATA=""; ONCE=0; COMPOSE_DIR="/opt/drawbridge"; UNIT="drawbridge"
+PUBKEY="/etc/drawbridge/index.pub"; INDEX_URL="${DRAWBRIDGE_INDEX_URL:-}"; PORT="${DRAWBRIDGE_PORT:-8090}"
+QUADLET="/etc/containers/systemd/drawbridge.container"; HELPER_VERSION="1"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --engine) ENGINE="$2"; shift 2;;
+    --data) DATA="$2"; shift 2;;
+    --once) ONCE=1; shift;;
+    --compose-dir) COMPOSE_DIR="$2"; shift 2;;
+    --unit) UNIT="$2"; shift 2;;
+    --pubkey) PUBKEY="$2"; shift 2;;
+    --index-url) INDEX_URL="$2"; shift 2;;
+    --port) PORT="$2"; shift 2;;
+    *) echo "unknown argument $1" >&2; exit 2;;
+  esac
+done
+[ -n "$ENGINE" ] && [ -n "$DATA" ] || { echo "need --engine and --data" >&2; exit 2; }
+CTL="$DATA/control"; REQ="$CTL/update-request"; RES="$CTL/update-result"
+PY=""; for c in python3 python; do if command -v "$c" >/dev/null && "$c" -c "pass" 2>/dev/null; then PY="$c"; break; fi; done
+[ -n "$PY" ] || { echo "python3 is required on the host" >&2; exit 2; }
+
+json_get() { "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2]) or "")' "$1" "$2"; }
+
+write_json() {  # write_json <file> key=value ...  (values are strings; "log_tail" is read from $LOG_TAIL_FILE)
+  local out="$1"; shift
+  "$PY" - "$out" "$@" <<'PYEOF'
+import json, os, sys, time
+out, pairs = sys.argv[1], sys.argv[2:]
+d = dict(p.split("=", 1) for p in pairs)
+d["finished"] = time.time()
+lt = os.environ.get("LOG_TAIL_FILE")
+if lt and os.path.exists(lt):
+    d["log_tail"] = open(lt, errors="replace").read().splitlines()[-200:]
+tmp = out + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2)
+os.replace(tmp, out)
+PYEOF
+}
+
+heartbeat() { "$PY" -c 'import json,sys,time,os; p=sys.argv[1]; json.dump({"engine":sys.argv[2],"version":sys.argv[3],"heartbeat":time.time()},open(p+".tmp","w")); os.replace(p+".tmp",p)' "$CTL/helper.json" "$ENGINE" "$HELPER_VERSION"; }
+
+verify_digest() {  # verify_digest <version> <digest>: digest must be listed for that version in the signed index
+  local version="$1" digest="$2" tmp; tmp="$(mktemp -d)"
+  if [ "$ENGINE" = fake ] && [ -z "$INDEX_URL" ]; then return 0; fi
+  command -v minisign >/dev/null || { echo "minisign not installed on the host"; return 1; }
+  curl -fsSL "$INDEX_URL/index.json" -o "$tmp/index.json" && curl -fsSL "$INDEX_URL/index.json.minisig" -o "$tmp/index.json.minisig" \
+    || { echo "could not download the index"; return 1; }
+  minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig" || { echo "index signature does not verify"; return 1; }
+  "$PY" - "$tmp/index.json" "$version" "$digest" <<'PYEOF' || { echo "version/digest not in the signed release list"; return 1; }
+import json, sys
+idx, v, d = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
+ok = any(r.get("version") == v and r.get("image_digest") == d and not r.get("yanked") for r in idx.get("releases", []))
+sys.exit(0 if ok else 1)
+PYEOF
+}
+
+health_ok() {  # health_ok <expected version>
+  local want="$1" i
+  for i in $(seq 1 60); do
+    if v="$(curl -fsS "http://127.0.0.1:$PORT/api/health" 2>/dev/null | "$PY" -c 'import json,sys; print(json.load(sys.stdin)["version"])')"; then
+      [ "$v" = "$want" ] && return 0
+    fi
+    sleep 5
+  done
+  return 1
+}
+
+# ---- engine backends: current_image / set_image / restart / logs ----
+current_image() {
+  case "$ENGINE" in
+    docker) grep -E '^DRAWBRIDGE_IMAGE=' "$COMPOSE_DIR/.env" | cut -d= -f2-;;
+    podman) grep -E '^Image=' "$QUADLET" | cut -d= -f2-;;
+    fake) cat "$CTL/fake-image" 2>/dev/null || echo "ghcr.io/exit-the-moat/drawbridge@sha256:fake-current";;
+  esac
+}
+set_image() {
+  case "$ENGINE" in
+    docker) sed -i "s|^DRAWBRIDGE_IMAGE=.*|DRAWBRIDGE_IMAGE=$1|" "$COMPOSE_DIR/.env";;
+    podman) sed -i "s|^Image=.*|Image=$1|" "$QUADLET";;
+    fake) echo "$1" > "$CTL/fake-image";;
+  esac
+}
+pull() {
+  case "$ENGINE" in
+    docker) (cd "$COMPOSE_DIR" && docker compose pull);;
+    podman) podman pull "$1";;
+    fake) true;;
+  esac
+}
+restart() {
+  case "$ENGINE" in
+    docker) (cd "$COMPOSE_DIR" && docker compose up -d --wait --wait-timeout 300);;
+    podman) systemctl daemon-reload && systemctl restart "$UNIT" && podman healthcheck run systemd-"$UNIT" >/dev/null 2>&1 || true;;
+    fake) true;;
+  esac
+}
+stop_container() {
+  case "$ENGINE" in
+    docker) (cd "$COMPOSE_DIR" && docker compose stop -t 150);;
+    podman) systemctl stop "$UNIT";;
+    fake) true;;
+  esac
+}
+logs_tail() {
+  case "$ENGINE" in
+    docker) (cd "$COMPOSE_DIR" && docker compose logs --tail 200) > "$1" 2>&1 || true;;
+    podman) journalctl -u "$UNIT" -n 200 --no-pager > "$1" 2>&1 || true;;
+    fake) echo "fake engine: no logs" > "$1";;
+  esac
+}
+
+handle() {
+  local id action version digest backup prev img
+  id="$(json_get "$REQ" id)"; action="$(json_get "$REQ" action)"; version="$(json_get "$REQ" version)"
+  digest="$(json_get "$REQ" digest)"; backup="$(json_get "$REQ" backup)"
+  mv "$REQ" "$REQ.processing"
+  if ! msg="$(verify_digest "$version" "$digest" 2>&1)"; then
+    write_json "$RES" id="$id" status=refused version="$version" detail="$msg"; return; fi
+  if [ -z "$backup" ] || [ ! -f "$backup/drawbridge.sqlite" ]; then
+    write_json "$RES" id="$id" status=refused version="$version" detail="backup missing: $backup"; return; fi
+  prev="$(current_image)"; echo "$prev" > "$CTL/previous-image"
+  img="ghcr.io/exit-the-moat/drawbridge@$digest"
+  [ "$ENGINE" = fake ] && img="fake/drawbridge@$digest"
+  if ! pull "$img" >/dev/null 2>&1; then
+    write_json "$RES" id="$id" status=failed version="$version" detail="pull failed; nothing changed"; return; fi
+  set_image "$img"
+  # The result is written before the restart: the new container reads it at start.
+  write_json "$RES" id="$id" status=switching version="$version" detail="restarting on $img"
+  if restart && { [ "$ENGINE" = fake ] || health_ok "$version"; }; then
+    write_json "$RES" id="$id" status=updated version="$version" detail="now on $img (previous: $prev)"
+  else
+    LOG_TAIL_FILE="$(mktemp)"; export LOG_TAIL_FILE; logs_tail "$LOG_TAIL_FILE"
+    stop_container || true
+    set_image "$prev"
+    cp "$backup/drawbridge.sqlite" "$DATA/db/drawbridge.sqlite"
+    rm -f "$DATA/db/drawbridge.sqlite-wal" "$DATA/db/drawbridge.sqlite-shm"
+    restart || true
+    write_json "$RES" id="$id" status=rolled_back version="$version" detail="$version did not become healthy; restored $prev and the DB backup"
+    unset LOG_TAIL_FILE
+  fi
+  rm -f "$REQ.processing"
+}
+
+mkdir -p "$CTL"
+heartbeat
+if [ "$ONCE" = 1 ]; then
+  [ -f "$REQ" ] && handle
+  heartbeat
+  exit 0
+fi
+while true; do  # without systemd: poll
+  [ -f "$REQ" ] && handle && heartbeat
+  sleep 2
+done

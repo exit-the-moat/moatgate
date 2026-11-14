@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# One-time host install for Drawbridge (plan sections 7b/7c, decision 16):
+#   - checks the host prerequisites (tt-kmd device nodes, 1 GB hugepages, rootful engine, minisign);
+#   - writes the Quadlet unit (podman) or compose.yaml + .env (docker), with the image pinned by digest;
+#   - installs the update helper (drawbridge-helper.sh + systemd path/service units).
+#
+#   sudo deploy/install.sh --engine podman|docker --data /srv/drawbridge --digest sha256:<...> \
+#        [--port 8090] [--compose-dir /opt/drawbridge] [--index-url URL] [--pubkey FILE] [--dry-run]
+#
+# Nothing is pulled or started; the last lines print the commands to start it. --dry-run prints what would be
+# written without touching the host.
+set -euo pipefail
+ENGINE=""; DATA=""; DIGEST=""; PORT=8090; COMPOSE_DIR=/opt/drawbridge; INDEX_URL=""; PUBKEY=""; DRY=0
+HERE="$(cd "$(dirname "$0")" && pwd)"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --engine) ENGINE="$2"; shift 2;;
+    --data) DATA="$2"; shift 2;;
+    --digest) DIGEST="$2"; shift 2;;
+    --port) PORT="$2"; shift 2;;
+    --compose-dir) COMPOSE_DIR="$2"; shift 2;;
+    --index-url) INDEX_URL="$2"; shift 2;;
+    --pubkey) PUBKEY="$2"; shift 2;;
+    --dry-run) DRY=1; shift;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0;;
+    *) echo "unknown argument $1" >&2; exit 2;;
+  esac
+done
+case "$ENGINE" in podman|docker) ;; *) echo "--engine podman|docker is required" >&2; exit 2;; esac
+[ -n "$DATA" ] || { echo "--data is required (a folder on a fast disk, e.g. the NVMe)" >&2; exit 2; }
+[ -n "$DIGEST" ] || { echo "--digest sha256:... is required (the image is always pinned by digest)" >&2; exit 2; }
+IMAGE="ghcr.io/exit-the-moat/drawbridge@$DIGEST"
+
+say() { echo "[install] $*"; }
+put() {  # put <path> <mode>  (content on stdin)
+  if [ "$DRY" = 1 ]; then echo "----- would write $1"; cat; echo; return; fi
+  install -D -m "$2" /dev/stdin "$1"; say "wrote $1"
+}
+
+# ---- prerequisites (warnings, not hard failures: the UI explains what's missing too)
+[ "$DRY" = 1 ] || [ "$(id -u)" = 0 ] || { echo "run as root (rootful engine only)" >&2; exit 1; }
+devs=(); for d in /dev/tenstorrent/*; do [ -e "$d" ] && devs+=("$d"); done
+[ ${#devs[@]} -gt 0 ] || say "WARNING: no /dev/tenstorrent/* found (tt-kmd not loaded?). Fake mode still works."
+hp=$(cat /sys/kernel/mm/hugepages/hugepages-1048576kB/nr_hugepages 2>/dev/null || echo 0)
+need=$(( ${#devs[@]} * 4 ))
+[ "$hp" -ge "$need" ] || say "WARNING: $hp x 1 GB hugepages, $need needed (4 per card)"
+mountpoint -q /dev/hugepages-1G 2>/dev/null || say "WARNING: /dev/hugepages-1G is not mounted"
+command -v "$ENGINE" >/dev/null || say "WARNING: $ENGINE not found"
+command -v minisign >/dev/null || say "WARNING: minisign not found: the helper can't verify updates without it"
+GID=0; [ ${#devs[@]} -gt 0 ] && GID=$(stat -c %g "${devs[0]}")
+[ "$GID" != 0 ] || [ ${#devs[@]} -eq 0 ] || say "NOTE: device nodes are root-only (gid 0); see the README (udev rule or runners as root)"
+[ "$DRY" = 1 ] || mkdir -p "$DATA"
+
+# ---- the unit
+if [ "$ENGINE" = podman ]; then
+  sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|^Volume=/srv/drawbridge:/data|Volume=$DATA:/data|" \
+      -e "s|^PublishPort=.*|PublishPort=127.0.0.1:$PORT:8090|" "$HERE/podman/drawbridge.container" \
+    | put /etc/containers/systemd/drawbridge.container 0644
+else
+  { sed -n '1,/^    devices:/{/^    devices:/!p;}' "$HERE/docker/compose.yaml"
+    if [ ${#devs[@]} -gt 0 ]; then
+      echo "    devices:                                      # the cards install.sh found"
+      for d in "${devs[@]}"; do echo "      - $d:$d"; done
+    else
+      echo "    devices: []                                   # no cards found at install time"
+    fi
+    sed -n '/^    volumes:/,$p' "$HERE/docker/compose.yaml"; } | put "$COMPOSE_DIR/compose.yaml" 0644
+  printf 'DRAWBRIDGE_IMAGE=%s\nDRAWBRIDGE_DATA=%s\nDRAWBRIDGE_PORT=%s\nTT_DEVICE_GID=%s\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
+    | put "$COMPOSE_DIR/.env" 0600
+fi
+
+# ---- the update helper
+put /usr/local/libexec/drawbridge-helper.sh 0755 < "$HERE/helper/drawbridge-helper.sh"
+[ -z "$PUBKEY" ] || put /etc/drawbridge/index.pub 0644 < "$PUBKEY"
+sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" -e "s|@COMPOSE_DIR@|$COMPOSE_DIR|g" -e "s|@INDEX_URL@|$INDEX_URL|g" \
+    -e "s|@PORT@|$PORT|g" "$HERE/helper/drawbridge-helper.service" | put /etc/systemd/system/drawbridge-helper.service 0644
+sed -e "s|@DATA@|$DATA|g" "$HERE/helper/drawbridge-helper.path" | put /etc/systemd/system/drawbridge-helper.path 0644
+
+say "done. Start it with:"
+if [ "$ENGINE" = podman ]; then
+  echo "  systemctl daemon-reload && systemctl start drawbridge && systemctl enable --now drawbridge-helper.path"
+else
+  echo "  systemctl daemon-reload && (cd $COMPOSE_DIR && docker compose up -d --wait) && systemctl enable --now drawbridge-helper.path"
+fi
+echo "  The admin password is printed once in the container log at first start."
