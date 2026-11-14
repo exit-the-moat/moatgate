@@ -144,3 +144,18 @@ def test_real_keypair_format_and_shipped_key():
     assert verify(b"data", sign(b"data", sec, "tc"), [k]) == "tc"
     shipped = [x.key_id_hex for x in load_keys([])]
     assert "B36BBD3104EF4DD4" in shipped
+
+
+def test_encrypted_secret_key_roundtrip():
+    from drawbridge.minisign import (MinisignError, encrypt_secret, generate_keypair, is_encrypted,
+                                     public_key_of)
+    pub, sec = generate_keypair("t")
+    enc = encrypt_secret(sec, "correct horse", opslimit=524288, memlimit=16777216)  # fast params for the test
+    assert is_encrypted(enc) and enc.startswith("untrusted comment: minisign encrypted secret key")
+    k = load_public_key(pub)
+    assert public_key_of(enc, "correct horse").key_id == k.key_id
+    assert verify(b"d", sign(b"d", enc, "tc", password=lambda: "correct horse"), [k]) == "tc"
+    with pytest.raises(MinisignError, match="wrong passphrase"):
+        sign(b"d", enc, password="wrong")
+    with pytest.raises(MinisignError, match="passphrase is needed"):
+        sign(b"d", enc)

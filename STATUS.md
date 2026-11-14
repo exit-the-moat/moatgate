@@ -79,7 +79,7 @@ accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallba
 Real minisign key pair generated with Drawbridge's own code (key id B36BBD3104EF4DD4). Public key in
 `src/drawbridge/keys/drawbridge-index.pub` (trusted by every release) and in the index repo; the index repo's
 `index.json` is signed with it. The secret key is **unencrypted** and outside every repo, with the maintainer
-(encrypt it with `minisign -C`). Tests keep using the TEST key.
+(encrypt it with `drawbridge-index/tools/encrypt_secret_key.py` or `minisign -C`). Tests keep using the TEST key.
 
 Open WebUI compatibility is out of scope for now (maintainer's decision); the plain OpenAI API stays.
 
