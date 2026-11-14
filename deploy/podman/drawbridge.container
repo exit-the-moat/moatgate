@@ -24,8 +24,7 @@ HealthTimeout=5s
 HealthRetries=4
 HealthStartPeriod=60s
 Notify=healthy
-# Clean mesh close needs time (serve.sh waits 120 s). To verify on the host's podman: StopTimeout key;
-# if it is not supported there, use PodmanArgs=--stop-timeout 150 instead.
+# Clean mesh close needs time (serve.sh waits 120 s). StopTimeout= is supported by podman 5.8.2 (the server).
 StopTimeout=150
 
 [Service]

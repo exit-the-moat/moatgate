@@ -68,9 +68,14 @@ Index repo: `.venv\Scripts\python tools/index_tools.py validate|build|verify`, `
 5. Stop-sequence cancellation in runners (today the gateway cuts the text; the runner may keep generating until the
    connection closes); job API for long image batches; Messages `strict` validation against the tool schema.
 
+## Server facts (checked read-only by the main session, 14 Nov)
+
+Port 8090 is free; `/dev/tenstorrent/0` and `/1` are `crw-rw-rw- root:root` (udev `MODE="0666"`), so device access needs
+no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2, whose Quadlet supports
+`StopTimeout=`.
+
 ## Open questions
 
-- Port 8090 is a placeholder: check it's free on the server.
 - The real index minisign key (maintainer, offline) and the GitHub repos/ghcr image: each needs the maintainer's yes.
 - Pinned HF revisions for the three plugins' models (manifests say `main` with a TODO).
 - Drama 3 model repo and licence text for `MODEL_LICENCE.md`: taken from the plan; to re-check against the model card.

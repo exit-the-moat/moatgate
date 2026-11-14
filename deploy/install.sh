@@ -48,7 +48,7 @@ mountpoint -q /dev/hugepages-1G 2>/dev/null || say "WARNING: /dev/hugepages-1G i
 command -v "$ENGINE" >/dev/null || say "WARNING: $ENGINE not found"
 command -v minisign >/dev/null || say "WARNING: minisign not found: the helper can't verify updates without it"
 GID=0; [ ${#devs[@]} -gt 0 ] && GID=$(stat -c %g "${devs[0]}")
-[ "$GID" != 0 ] || [ ${#devs[@]} -eq 0 ] || say "NOTE: device nodes are root-only (gid 0); see the README (udev rule or runners as root)"
+[ "$GID" != 0 ] || [ ${#devs[@]} -eq 0 ] || [ -w "${devs[0]}" ] && [ "$(stat -c %a "${devs[0]}")" = 666 ] || say "NOTE: device nodes are root-only (gid 0); add a udev rule (MODE=0666 or a group) or run runners as root"
 [ "$DRY" = 1 ] || mkdir -p "$DATA"
 
 # ---- the unit
