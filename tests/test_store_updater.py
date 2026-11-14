@@ -159,3 +159,19 @@ def test_encrypted_secret_key_roundtrip():
         sign(b"d", enc, password="wrong")
     with pytest.raises(MinisignError, match="passphrase is needed"):
         sign(b"d", enc)
+
+
+def test_encrypted_key_real_minisign_defaults():
+    """minisign's real default cost (opslimit 33554432, memlimit 1 GiB -> N=2^20, r=8, p=1): must work on Windows,
+    where hashlib.scrypt can't take maxmem >= 2^31."""
+    import time
+    from moatgate.minisign import (OPSLIMIT_SENSITIVE, MEMLIMIT_SENSITIVE, _scrypt_params, encrypt_secret,
+                                     generate_keypair, public_key_of)
+    assert _scrypt_params(OPSLIMIT_SENSITIVE, MEMLIMIT_SENSITIVE) == (1 << 20, 8, 1)
+    pub, sec = generate_keypair("t")
+    t0 = time.time()
+    enc = encrypt_secret(sec, "a real passphrase")          # default = real parameters
+    k = load_public_key(pub)
+    assert public_key_of(enc, "a real passphrase").key_id == k.key_id
+    assert verify(b"d", sign(b"d", enc, "tc", password="a real passphrase"), [k]) == "tc"
+    assert time.time() - t0 < 120
