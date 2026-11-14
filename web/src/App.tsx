@@ -1,0 +1,157 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { api, ApiError, StateInfo } from "./api";
+import CardPlan from "./pages/CardPlan";
+import Switching from "./pages/Switching";
+import Models from "./pages/Models";
+import Playground from "./pages/Playground";
+import ApiKeys from "./pages/ApiKeys";
+import Plugins from "./pages/Plugins";
+import Logs from "./pages/Logs";
+import Settings from "./pages/Settings";
+
+/** Poll a JSON endpoint; `reload()` refreshes now. */
+export function usePoll<T>(path: string | null, ms = 3000): { data: T | null; error: string | null; reload: () => void } {
+  const [data, setData] = useState<T | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const tick = useRef(0);
+  const load = useCallback(async () => {
+    if (!path) return;
+    const my = ++tick.current;
+    try {
+      const d = await api<T>(path);
+      if (my === tick.current) {
+        setData(d);
+        setError(null);
+      }
+    } catch (e) {
+      if (my === tick.current) setError((e as Error).message);
+    }
+  }, [path]);
+  useEffect(() => {
+    load();
+    if (!ms) return;
+    const t = setInterval(load, ms);
+    return () => clearInterval(t);
+  }, [load, ms]);
+  return { data, error, reload: load };
+}
+
+export function useHashRoute(): [string, string[]] {
+  const [hash, setHash] = useState(window.location.hash || "#/plan");
+  useEffect(() => {
+    const f = () => setHash(window.location.hash || "#/plan");
+    window.addEventListener("hashchange", f);
+    return () => window.removeEventListener("hashchange", f);
+  }, []);
+  const parts = hash.replace(/^#\//, "").split("/");
+  return [parts[0] || "plan", parts.slice(1)];
+}
+
+export function go(path: string) {
+  window.location.hash = "#/" + path;
+}
+
+const NAV = [
+  ["plan", "Card plan"],
+  ["playground", "Playground"],
+  ["models", "Models & downloads"],
+  ["api", "API, keys & access"],
+  ["plugins", "Plugins & updates"],
+  ["logs", "Logs"],
+  ["settings", "Settings"],
+];
+
+function Login({ onDone }: { onDone: () => void }) {
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <div className="login">
+      <form
+        className="panel"
+        onSubmit={async (e) => {
+          e.preventDefault();
+          try {
+            await api("/api/auth/login", { body: { password: pw } });
+            onDone();
+          } catch (ex) {
+            setErr((ex as Error).message);
+          }
+        }}
+      >
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">↗</div>
+          <div className="col" style={{ gap: 0 }}>
+            <span className="brand-name"><b>EXIT</b> THE MOAT</span>
+            <span className="brand-sub">Drawbridge</span>
+          </div>
+        </div>
+        <label className="field">
+          Admin password
+          <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
+        </label>
+        {err && <div className="note error">{err}</div>}
+        <button className="btn btn-primary" type="submit">Sign in</button>
+        <p className="tiny muted">The password was printed once to the container log at first start.</p>
+      </form>
+    </div>
+  );
+}
+
+export default function App() {
+  const [authed, setAuthed] = useState<boolean | null>(null);
+  const [page, args] = useHashRoute();
+  const state = usePoll<StateInfo>(authed ? "/api/state" : null, 2500);
+
+  useEffect(() => {
+    api("/api/auth/me").then(() => setAuthed(true)).catch((e: ApiError) => setAuthed(e.status === 401 ? false : null));
+  }, []);
+  useEffect(() => {
+    if (state.error && state.error.includes("missing API key")) setAuthed(false);
+  }, [state.error]);
+
+  if (authed === null) return <div className="login muted">Connecting…</div>;
+  if (!authed) return <Login onDone={() => setAuthed(true)} />;
+
+  const inv = state.data?.inventory;
+  const active = page === "switch" ? "plan" : page;
+  return (
+    <div className="app">
+      <nav className="nav" aria-label="Main">
+        <div className="brand">
+          <div className="brand-mark" aria-hidden="true">↗</div>
+          <div className="col" style={{ gap: 0 }}>
+            <span className="brand-name"><b>EXIT</b> THE MOAT</span>
+            <span className="brand-sub">Drawbridge{state.data?.fake ? " · fake mode" : ""}</span>
+          </div>
+        </div>
+        {NAV.map(([id, label]) => (
+          <a key={id} href={"#/" + id} className={active === id ? "active" : ""} aria-current={active === id ? "page" : undefined}>
+            {label}
+          </a>
+        ))}
+        <div className="host-box">
+          <strong>Host</strong>
+          {inv ? (
+            <>
+              <span>{inv.host_cpu_threads} CPU threads · {inv.host_ram_gb} GB RAM</span>
+              <span>{inv.cards.length} × {inv.cards[0]?.board ?? "card"} {inv.fake ? "(fake)" : "detected"}</span>
+            </>
+          ) : (
+            <span>…</span>
+          )}
+        </div>
+      </nav>
+      <main className="main">
+        {state.error && !state.data && <div className="note error">Can't reach Drawbridge: {state.error}</div>}
+        {state.data && page === "plan" && <CardPlan state={state.data} reload={state.reload} />}
+        {page === "switch" && <Switching id={args[0]} />}
+        {state.data && page === "models" && <Models state={state.data} />}
+        {state.data && page === "playground" && <Playground state={state.data} />}
+        {state.data && page === "api" && <ApiKeys state={state.data} />}
+        {state.data && page === "plugins" && <Plugins state={state.data} reloadState={state.reload} />}
+        {state.data && page === "logs" && <Logs state={state.data} />}
+        {state.data && page === "settings" && <Settings state={state.data} onLogout={() => setAuthed(false)} />}
+      </main>
+    </div>
+  );
+}

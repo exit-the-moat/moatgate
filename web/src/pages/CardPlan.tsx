@@ -1,0 +1,453 @@
+import { useEffect, useMemo, useState } from "react";
+import { api, Assignment, Inventory, MODALITY_LABEL, Plan, PluginInfo, StateInfo, Validation } from "../api";
+import { go, usePoll } from "../App";
+
+function keyOf(a: Assignment) {
+  return `${a.plugin}:${a.topology}:${a.cards.length ? a.cards.join("+") : "cpu"}`;
+}
+
+function connected(inv: Inventory, cards: number[]): boolean {
+  if (cards.length <= 1) return true;
+  const set = new Set(cards);
+  const seen = new Set([cards[0]]);
+  const todo = [cards[0]];
+  while (todo.length) {
+    const x = todo.pop()!;
+    for (const l of inv.links) {
+      for (const [u, v] of [[l.a, l.b], [l.b, l.a]]) {
+        if (u === x && set.has(v) && !seen.has(v)) {
+          seen.add(v);
+          todo.push(v);
+        }
+      }
+    }
+  }
+  return seen.size === set.size;
+}
+
+/** Card sets of size n that contain `anchor`, contiguous first, honouring the link requirement. */
+function candidateSets(inv: Inventory, n: number, anchor: number, linked: boolean): number[][] {
+  const all = inv.cards.filter((c) => c.enabled).map((c) => c.index);
+  const out: number[][] = [];
+  for (let start = anchor - n + 1; start <= anchor; start++) {
+    const s = Array.from({ length: n }, (_, i) => start + i);
+    if (s.every((x) => all.includes(x)) && (!linked || connected(inv, s))) out.push(s);
+  }
+  return out;
+}
+
+function sameAssignments(a: Assignment[], b: Assignment[]) {
+  const ka = a.map(keyOf).sort().join("|");
+  const kb = b.map(keyOf).sort().join("|");
+  return ka === kb;
+}
+
+export default function CardPlan({ state, reload }: { state: StateInfo; reload: () => void }) {
+  const inv = state.inventory;
+  const plugins = state.plugins;
+  const presets = usePoll<{ data: Plan[] }>("/api/plans", 0);
+  const models = usePoll<{ names: { plugin: string; weights_ready: boolean }[] }>("/api/models", 5000);
+  const [draft, setDraft] = useState<Plan>(() => state.current_plan ?? state.last_plan ?? { name: "unsaved plan", assignments: [] });
+  const [presetId, setPresetId] = useState<string | null>(draft.id ?? null);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [dragOver, setDragOver] = useState<string | null>(null);
+  const [validation, setValidation] = useState<Validation | null>(null);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const pluginById = useMemo(() => Object.fromEntries(plugins.map((p) => [p.id, p])), [plugins]);
+  const weightsReady = (pid: string) => models.data?.names.find((n) => n.plugin === pid)?.weights_ready ?? true;
+
+  useEffect(() => {
+    const t = setTimeout(() => {
+      api<Validation>("/api/plans/validate", { body: draft }).then(setValidation).catch((e) => setMsg(e.message));
+    }, 250);
+    return () => clearTimeout(t);
+  }, [draft]);
+
+  const owner = (card: number) => draft.assignments.find((a) => a.cards.includes(card));
+
+  function place(pid: string, card: number | null) {
+    setMsg(null);
+    const p = pluginById[pid];
+    if (!p) return;
+    let a: Assignment | null = null;
+    if (card === null) {
+      const t = p.topologies.find((x) => x.cards === 0);
+      if (!t) return setMsg(`${p.display_name} needs a card; drop it on a card.`);
+      a = { plugin: pid, topology: t.name, cards: [] };
+    } else {
+      for (const t of [...p.topologies].filter((x) => x.cards > 0).sort((x, y) => x.cards - y.cards)) {
+        const sets = candidateSets(inv, t.cards, card, t.links === "required");
+        if (sets.length) {
+          a = { plugin: pid, topology: t.name, cards: sets[sets.length - 1] };
+          break;
+        }
+      }
+      if (!a) return setMsg(`${p.display_name} has no topology that fits on card ${card}.`);
+    }
+    const taken = new Set(a.cards);
+    const rest = draft.assignments.filter((x) => !x.cards.some((c) => taken.has(c)) && !(a!.cards.length === 0 && x.plugin === pid && x.cards.length === 0));
+    setDraft({ ...draft, assignments: [...rest, a] });
+    setPresetId(null);
+    setSelected(null);
+  }
+
+  function changeTopology(a: Assignment, name: string) {
+    const p = pluginById[a.plugin];
+    const t = p.topologies.find((x) => x.name === name)!;
+    let cards: number[] = [];
+    if (t.cards > 0) {
+      const anchor = a.cards[0] ?? 0;
+      const sets = candidateSets(inv, t.cards, anchor, t.links === "required").concat(
+        candidateSets(inv, t.cards, anchor + t.cards - 1, t.links === "required"),
+      );
+      if (!sets.length) return setMsg(`No ${t.cards} ${t.links === "required" ? "linked " : ""}cards around card ${anchor}.`);
+      cards = sets[0];
+    }
+    const taken = new Set(cards);
+    const rest = draft.assignments.filter((x) => x !== a && !x.cards.some((c) => taken.has(c)));
+    setDraft({ ...draft, assignments: [...rest, { ...a, topology: name, cards }] });
+    setPresetId(null);
+  }
+
+  function remove(a: Assignment) {
+    setDraft({ ...draft, assignments: draft.assignments.filter((x) => x !== a) });
+    setPresetId(null);
+  }
+
+  async function apply() {
+    setBusy(true);
+    setMsg(null);
+    try {
+      const sw = await api<{ id: string }>("/api/apply", { body: draft });
+      reload();
+      go("switch/" + sw.id);
+    } catch (e) {
+      setMsg((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePreset() {
+    const name = window.prompt("Preset name", draft.name !== "unsaved plan" ? draft.name : "");
+    if (!name) return;
+    const saved = await api<Plan>("/api/plans", { body: { ...draft, id: null, name } });
+    setDraft(saved);
+    setPresetId(saved.id ?? null);
+    presets.reload();
+  }
+
+  async function deletePreset() {
+    if (!presetId || !window.confirm("Delete this preset? Running workloads are not affected.")) return;
+    await api(`/api/plans/${presetId}`, { method: "DELETE" });
+    setPresetId(null);
+    presets.reload();
+  }
+
+  const instanceFor = (a: Assignment) => state.instances.find((i) => i.key === keyOf(a));
+  const unchanged = state.current_plan ? sameAssignments(state.current_plan.assignments, draft.assignments) : draft.assignments.length === 0;
+  const running = state.switch?.state === "running" ? state.switch : null;
+  const n = inv.cards.length;
+  const cols = `repeat(${Math.max(1, n)}, minmax(0, 1fr))`;
+  const cpuAssignments = draft.assignments.filter((a) => a.cards.length === 0);
+
+  const dropProps = (target: string, card: number | null) => ({
+    onDragOver: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOver(target);
+    },
+    onDragLeave: () => setDragOver(null),
+    onDrop: (e: React.DragEvent) => {
+      e.preventDefault();
+      setDragOver(null);
+      const pid = e.dataTransfer.getData("text/plain");
+      if (pid) place(pid, card);
+    },
+  });
+
+  const slots: JSX.Element[] = [];
+  for (const c of inv.cards) {
+    const a = owner(c.index);
+    if (!a) {
+      slots.push(
+        <button
+          key={`empty${c.index}`}
+          className={`slot empty ${dragOver === `c${c.index}` ? "target" : ""}`}
+          onClick={() => selected && place(selected, c.index)}
+          aria-label={`Card ${c.index}: empty${selected ? `, place ${pluginById[selected]?.display_name}` : ""}`}
+          {...dropProps(`c${c.index}`, c.index)}
+        >
+          {selected ? `Place ${pluginById[selected]?.display_name} here` : "Empty · drop a workload here"}
+        </button>,
+      );
+      continue;
+    }
+    const sorted = [...a.cards].sort((x, y) => x - y);
+    const contiguous = sorted.every((x, i) => i === 0 || x === sorted[i - 1] + 1);
+    if (contiguous && c.index !== sorted[0]) continue;
+    const p = pluginById[a.plugin];
+    const inst = instanceFor(a);
+    slots.push(
+      <WorkBlock
+        key={`w${c.index}`}
+        a={a}
+        p={p}
+        inst={inst}
+        span={contiguous ? sorted.length : 1}
+        partOf={contiguous ? null : sorted}
+        onTopology={(t) => changeTopology(a, t)}
+        onRemove={() => remove(a)}
+        drop={dropProps(`c${c.index}`, c.index)}
+        target={dragOver === `c${c.index}`}
+      />,
+    );
+  }
+
+  return (
+    <>
+      <header className="page-head">
+        <div>
+          <h1>Card plan</h1>
+          <p className="sub">Drag a workload onto one or more cards (or tap it, then tap a card). Apply switches everything in one go; unchanged workloads keep running.</p>
+        </div>
+        <div className="row">
+          <button className="btn" onClick={savePreset} disabled={!draft.assignments.length}>Save as preset</button>
+          {presetId && <button className="btn btn-danger" onClick={deletePreset}>Delete preset</button>}
+          <button className="btn btn-primary" onClick={apply} disabled={busy || !!running || !validation?.ok}>
+            {unchanged ? "Re-apply plan" : "Apply plan"}
+          </button>
+        </div>
+      </header>
+
+      {running && (
+        <div className="note info">
+          A switch is running ({running.plan.name}). <a href={`#/switch/${running.id}`}>Follow it</a>
+        </div>
+      )}
+      {state.plugin_errors.length > 0 && (
+        <div className="note error">
+          {state.plugin_errors.length} plugin folder(s) could not be read: {state.plugin_errors.map((e) => e.error).join("; ")}
+        </div>
+      )}
+
+      <section aria-label="Presets" className="row">
+        <span className="small muted">Presets</span>
+        {(presets.data?.data ?? []).map((p) => (
+          <button
+            key={p.id}
+            className={`chip ${presetId === p.id ? "on" : ""}`}
+            onClick={() => {
+              setDraft(JSON.parse(JSON.stringify(p)));
+              setPresetId(p.id ?? null);
+            }}
+          >
+            {p.name}
+          </button>
+        ))}
+        <button
+          className="chip dashed"
+          onClick={() => {
+            setDraft({ name: "unsaved plan", assignments: [] });
+            setPresetId(null);
+          }}
+        >
+          + New
+        </button>
+      </section>
+
+      <div className="split">
+        <section aria-label="Cards" className="wide col" style={{ gap: 14 }}>
+          {n === 0 ? (
+            <div className="note">No cards detected. {inv.warnings.join(" ")}</div>
+          ) : (
+            <>
+              <div className="cards-head" style={{ gridTemplateColumns: cols }}>
+                {inv.cards.map((c) => (
+                  <div key={c.index} className="card-head">
+                    <strong>Card {c.index}</strong>
+                    <span>
+                      {c.board} · {c.pcie} · {c.temp_c != null ? `${c.temp_c} °C` : "temp n/a"}
+                    </span>
+                    <span>{linkText(inv, c.index)}</span>
+                  </div>
+                ))}
+              </div>
+              <div className="cards-grid" style={{ gridTemplateColumns: cols }}>
+                {slots}
+              </div>
+            </>
+          )}
+          <div
+            className={`cpu-zone ${dragOver === "cpu" ? "target" : ""}`}
+            {...dropProps("cpu", null)}
+            onClick={() => selected && place(selected, null)}
+          >
+            <span className="label">Host CPU</span>
+            {cpuAssignments.length === 0 && <span className="muted small">Drop a CPU workload (e.g. speech to text) here.</span>}
+            {cpuAssignments.map((a) => {
+              const p = pluginById[a.plugin];
+              const inst = instanceFor(a);
+              return (
+                <div key={keyOf(a)} className="row" style={{ justifyContent: "space-between" }}>
+                  <div className="col" style={{ gap: 2 }}>
+                    <strong>{p?.display_name ?? a.plugin}</strong>
+                    <span className="small muted">{p ? MODALITY_LABEL[p.modality] : ""} · {stateText(inst)}</span>
+                  </div>
+                  <button className="btn btn-small" onClick={() => remove(a)} aria-label={`Remove ${p?.display_name}`}>Remove</button>
+                </div>
+              );
+            })}
+          </div>
+          {msg && <div className="note error">{msg}</div>}
+          {validation && validation.errors.length > 0 && (
+            <div className="note error">
+              <div className="col" style={{ gap: 4 }}>
+                {validation.errors.map((e) => <span key={e}>{e}</span>)}
+              </div>
+            </div>
+          )}
+          {validation?.warnings.map((w) => (
+            <div key={w} className="note" role="status">{w}</div>
+          ))}
+          {validation && validation.unmeasured.length > 0 && (
+            <div className="note info">Resources not measured yet (no guesses are used): {validation.unmeasured.join(", ")}</div>
+          )}
+        </section>
+
+        <aside aria-label="Workloads" className="side panel">
+          <h2>Workloads</h2>
+          <p className="small muted">Installed plugins. Drag onto cards, or tap one and then a card.</p>
+          {plugins.map((p) => {
+            const ready = weightsReady(p.id);
+            return (
+              <button
+                key={p.id}
+                className={`workload ${selected === p.id ? "selected" : ""}`}
+                draggable
+                onDragStart={(e) => e.dataTransfer.setData("text/plain", p.id)}
+                onClick={() => setSelected(selected === p.id ? null : p.id)}
+                aria-pressed={selected === p.id}
+              >
+                <span style={{ fontWeight: 600 }}>{p.display_name}</span>
+                <span className="tiny muted">
+                  {MODALITY_LABEL[p.modality]} · {topoText(p)}
+                </span>
+                {!ready && <span className="tiny amber">weights not downloaded</span>}
+              </button>
+            );
+          })}
+          {plugins.length === 0 && <p className="small muted">No plugins installed yet.</p>}
+          <div className="workload disabled" aria-disabled="true">
+            <span style={{ fontWeight: 600 }} className="muted">Video · later</span>
+            <span className="tiny muted">a plugin slot for new model types</span>
+          </div>
+          <a href="#/plugins" className="small">Get more plugins →</a>
+          <a href="#/models" className="small">Download weights →</a>
+        </aside>
+      </div>
+
+      <section aria-label="Endpoints" className="col">
+        <h2>Live endpoints</h2>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr><th>Workload</th><th>Cards</th><th>Model names</th><th>Endpoint</th><th>State</th><th>Queue</th></tr>
+            </thead>
+            <tbody>
+              {state.instances.map((i) => (
+                <tr key={i.key}>
+                  <td>{i.display_name}</td>
+                  <td className="mono">{i.cards.length ? i.cards.join(", ") : "CPU"}</td>
+                  <td className="mono">{i.model_names.join(", ")}</td>
+                  <td className="mono">{i.api.map((r) => r.split(" ")[1]).join(", ")}</td>
+                  <td>{i.state === "ready" ? <span className="teal dot">ready</span> : i.state}</td>
+                  <td className="mono">{i.inflight} running · {i.waiting} waiting</td>
+                </tr>
+              ))}
+              {state.instances.length === 0 && (
+                <tr><td colSpan={6} className="muted">Nothing is loaded. Build a plan above and apply it.</td></tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </>
+  );
+}
+
+function linkText(inv: Inventory, card: number) {
+  const peers = inv.links.filter((l) => l.a === card || l.b === card).map((l) => (l.a === card ? l.b : l.a));
+  return peers.length ? `linked to ${peers.join(", ")}` : "no links";
+}
+
+function topoText(p: PluginInfo) {
+  const counts = [...new Set(p.topologies.map((t) => t.cards))].sort();
+  return counts.map((c) => (c === 0 ? "CPU" : `${c} card${c > 1 ? "s" : ""}`)).join(" or ");
+}
+
+function stateText(inst?: { state: string; phase: string; progress: number }) {
+  if (!inst) return "loads on Apply";
+  if (inst.state === "ready") return "● running";
+  return `${inst.phase} ${Math.round(inst.progress * 100)} %`;
+}
+
+function WorkBlock(props: {
+  a: Assignment;
+  p?: PluginInfo;
+  inst?: { state: string; phase: string; progress: number };
+  span: number;
+  partOf: number[] | null;
+  onTopology: (t: string) => void;
+  onRemove: () => void;
+  drop: object;
+  target: boolean;
+}) {
+  const { a, p, inst } = props;
+  const topo = p?.topologies.find((t) => t.name === a.topology);
+  return (
+    <div
+      className={`slot work ${inst ? "" : "pending"}`}
+      style={{ gridColumn: `span ${props.span}`, outline: props.target ? "2px solid var(--amber)" : undefined }}
+      {...props.drop}
+    >
+      <div className="row" style={{ justifyContent: "space-between" }}>
+        <span className="label teal">{p ? MODALITY_LABEL[p.modality] : a.plugin}</span>
+        <button className="btn btn-small" onClick={props.onRemove} aria-label={`Remove ${p?.display_name}`}>×</button>
+      </div>
+      <span className="title">{p?.display_name ?? a.plugin}</span>
+      {p?.summary && <span className="small muted">{p.summary}</span>}
+      {props.partOf && <span className="tiny amber">cards {props.partOf.join(" + ")}</span>}
+      {p && p.topologies.length > 1 && (
+        <label className="field">
+          Topology
+          <select value={a.topology} onChange={(e) => props.onTopology(e.target.value)}>
+            {p.topologies.map((t) => (
+              <option key={t.name} value={t.name}>
+                {t.name} · {t.cards ? `${t.cards} card${t.cards > 1 ? "s" : ""}` : "CPU"}
+                {t.links === "required" ? " (linked)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div className="row" style={{ gap: 6 }}>
+        {topo?.context && <span className="badge">{topo.context.toLocaleString()} context</span>}
+        {topo && <span className="badge">{topo.max_concurrency} at a time</span>}
+        {p?.licence.restrictions.length ? <span className="badge amber">licence limits</span> : null}
+      </div>
+      <div className="facts">
+        {(p?.facts ?? []).slice(0, 2).map((f) => (
+          <span key={f.fact} title={`source: ${f.source}`}>
+            {f.fact} <span className="muted">({f.source})</span>
+          </span>
+        ))}
+      </div>
+      <span className={`tiny ${inst?.state === "ready" ? "teal" : "amber"}`}>{stateText(inst)}</span>
+      {inst && inst.state !== "ready" && (
+        <div className="progress amber"><div style={{ width: `${inst.progress * 100}%` }} /></div>
+      )}
+    </div>
+  );
+}

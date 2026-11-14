@@ -1,0 +1,224 @@
+import { useState } from "react";
+import { api, fmtTime, StateInfo } from "../api";
+import { usePoll } from "../App";
+
+interface Key {
+  id: string;
+  name: string;
+  owner: string;
+  hint: string;
+  scopes: { admin?: boolean; models?: string[] | null; modalities?: string[] | null };
+  claude_aliases: { enabled: boolean; map: Record<string, string> };
+  rate_limit_rpm: number | null;
+  last_used: number | null;
+  revoked: number | null;
+  created: number;
+}
+
+const ROUTES: [string, string, string][] = [
+  ["POST /v1/chat/completions", "chat", "OpenAI"],
+  ["POST /v1/audio/speech", "tts", "OpenAI"],
+  ["POST /v1/audio/transcriptions", "stt", "OpenAI"],
+  ["POST /v1/images/generations", "image", "OpenAI"],
+  ["POST /v1/messages", "chat", "Messages API"],
+  ["POST /v1/messages/count_tokens", "chat", "Messages API"],
+];
+
+function allowed(k: Key) {
+  if (k.scopes.admin) return "everything (admin)";
+  const parts = [];
+  parts.push(k.scopes.models ? `models ${k.scopes.models.join(", ")}` : "all models");
+  if (k.scopes.modalities) parts.push(k.scopes.modalities.join(" + ") + " only");
+  return parts.join(" · ");
+}
+
+export default function ApiKeys({ state }: { state: StateInfo }) {
+  const keys = usePoll<{ data: Key[] }>("/api/keys", 0);
+  const [show, setShow] = useState(false);
+  const [created, setCreated] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const origin = window.location.origin;
+  const live = (modality: string) => state.instances.some((i) => i.state === "ready" && i.modality === modality);
+  const chatModel = state.instances.find((i) => i.modality === "chat")?.model_names[0] ?? "<model>";
+
+  const py = `from openai import OpenAI
+client = OpenAI(base_url="${origin}/v1", api_key="sk-dbr-…")
+r = client.chat.completions.create(
+    model="${chatModel}",
+    messages=[{"role": "user", "content": "Hi"}])
+
+import anthropic   # Messages-API-compatible; answers come from the local model
+a = anthropic.Anthropic(base_url="${origin}", api_key="sk-dbr-…")
+a.messages.create(model="${chatModel}", max_tokens=256,
+                  messages=[{"role": "user", "content": "Hi"}])`;
+
+  return (
+    <>
+      <header className="page-head">
+        <div>
+          <h1>API, keys &amp; access</h1>
+          <p className="sub">OpenAI- and Messages-API-compatible endpoints for every running workload. Point Open WebUI, an OpenAI or Anthropic SDK, or your own code at it. Drawbridge is not Claude: answers come from the local models.</p>
+        </div>
+      </header>
+
+      <div className="split">
+        <section aria-label="Connect" className="wide panel">
+          <h2>Connect</h2>
+          <label className="field">
+            OpenAI base URL
+            <div className="row" style={{ flexWrap: "nowrap" }}>
+              <input type="text" readOnly value={`${origin}/v1`} />
+              <button className="btn" onClick={() => navigator.clipboard.writeText(`${origin}/v1`)}>Copy</button>
+            </div>
+          </label>
+          <label className="field">
+            Anthropic base URL (the SDK adds /v1/messages itself)
+            <div className="row" style={{ flexWrap: "nowrap" }}>
+              <input type="text" readOnly value={origin} />
+              <button className="btn" onClick={() => navigator.clipboard.writeText(origin)}>Copy</button>
+            </div>
+          </label>
+          <pre className="code">{py}</pre>
+          <div className="note info">
+            Open WebUI: Admin settings → Connections → OpenAI API, base URL {origin}/v1 and a key. Audio (speech to text / text to speech) and Images take the same URL. Clients that strip headers can use {origin}/openai/v1 and {origin}/anthropic.
+          </div>
+        </section>
+
+        <section aria-label="Endpoints" className="side panel">
+          <h2>Endpoints</h2>
+          {ROUTES.map(([r, mod, fam]) => (
+            <div key={r} className="row" style={{ justifyContent: "space-between" }}>
+              <span className="mono small">{r}{fam !== "OpenAI" ? " · " + fam : ""}</span>
+              {live(mod) ? <span className="badge teal">live</span> : <span className="badge">no model loaded</span>}
+            </div>
+          ))}
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="mono small">GET /v1/models</span>
+            <span className="badge teal">live</span>
+          </div>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="mono small">/api/* · plan, models, keys</span>
+            <span className="badge amber">admin only</span>
+          </div>
+          <a className="small" href="/api/docs" target="_blank" rel="noreferrer">OpenAPI reference →</a>
+        </section>
+      </div>
+
+      <section aria-label="API keys" className="col">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>API keys</h2>
+          <button className="btn btn-primary" onClick={() => { setShow(true); setCreated(null); }}>New key</button>
+        </div>
+        {err && <div className="note error">{err}</div>}
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Name</th><th>Key</th><th>Owner</th><th>Allowed</th><th>claude-* aliases</th><th>Limit</th><th>Last used</th><th><span className="sr-only">Actions</span></th></tr></thead>
+            <tbody>
+              {(keys.data?.data ?? []).map((k) => (
+                <tr key={k.id} style={{ opacity: k.revoked ? 0.5 : 1 }}>
+                  <td>{k.name}</td>
+                  <td className="mono">{k.hint}</td>
+                  <td>{k.owner}</td>
+                  <td className="small">{allowed(k)}</td>
+                  <td className="small">{k.claude_aliases.enabled ? Object.entries(k.claude_aliases.map).map(([a, b]) => `${a} → ${b}`).join(", ") : "off"}</td>
+                  <td className="mono">{k.rate_limit_rpm ? `${k.rate_limit_rpm}/min` : "none"}</td>
+                  <td className="small">{fmtTime(k.last_used)}</td>
+                  <td>
+                    {k.revoked ? <span className="muted small">revoked</span> : (
+                      <button className="btn btn-small btn-danger" onClick={() => window.confirm(`Revoke "${k.name}"? Clients using it stop working.`) &&
+                        api(`/api/keys/${k.id}`, { method: "DELETE" }).then(keys.reload).catch((e) => setErr(e.message))}>Revoke</button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section aria-label="Sign-in" className="col">
+        <div className="row"><h2>Sign-in &amp; users</h2><span className="badge">later phase</span></div>
+        <div className="row" style={{ alignItems: "stretch" }}>
+          {[["Local accounts", "user + password, roles admin / operator / user / viewer"], ["Microsoft Entra ID", "OpenID Connect, group → role mapping"], ["SAML 2.0", "any identity provider, metadata upload"]].map(([t, d]) => (
+            <div key={t} className="tile grow" style={{ minWidth: 220 }}><strong>{t}</strong><span className="small muted">{d}</span></div>
+          ))}
+        </div>
+        <p className="small muted">Today Drawbridge has one admin (password + API keys). Every request already carries a principal, so accounts plug in later without changing the API.</p>
+      </section>
+
+      {show && <NewKey state={state} onClose={() => setShow(false)} onCreated={(k) => { setCreated(k); keys.reload(); }} created={created} />}
+    </>
+  );
+}
+
+function NewKey({ state, onClose, onCreated, created }: { state: StateInfo; onClose: () => void; onCreated: (k: string) => void; created: string | null }) {
+  const [name, setName] = useState("");
+  const [admin, setAdmin] = useState(false);
+  const [models, setModels] = useState("");
+  const [mods, setMods] = useState<string[]>([]);
+  const [rpm, setRpm] = useState("");
+  const [aliases, setAliases] = useState(false);
+  const chatNames = state.plugins.filter((p) => p.modality === "chat").flatMap((p) => p.model_names);
+  const [aliasTarget, setAliasTarget] = useState(chatNames[0] ?? "");
+  const [err, setErr] = useState<string | null>(null);
+
+  async function create() {
+    setErr(null);
+    try {
+      const r = await api<{ key: string }>("/api/keys", {
+        body: {
+          name,
+          scopes: { admin, models: models.trim() ? models.split(",").map((s) => s.trim()) : null, modalities: mods.length ? mods : null },
+          claude_aliases: { enabled: aliases, map: aliases && aliasTarget ? { "claude-*": aliasTarget } : {} },
+          rate_limit_rpm: rpm ? +rpm : null,
+        },
+      });
+      onCreated(r.key);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
+
+  return (
+    <div className="modal-back" role="dialog" aria-modal="true" aria-label="New API key">
+      <div className="modal">
+        <h2>New API key</h2>
+        {created ? (
+          <>
+            <div className="note">This key is shown once. Copy it now; only a hash is stored.</div>
+            <div className="row" style={{ flexWrap: "nowrap" }}>
+              <input type="text" readOnly value={created} className="mono" />
+              <button className="btn" onClick={() => navigator.clipboard.writeText(created)}>Copy</button>
+            </div>
+            <button className="btn btn-primary" onClick={onClose}>Done</button>
+          </>
+        ) : (
+          <>
+            <label className="field">Name<input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Open WebUI" /></label>
+            <label className="check"><input type="checkbox" checked={admin} onChange={(e) => setAdmin(e.target.checked)} /><span>Admin (management API: plans, downloads, keys)</span></label>
+            <label className="field">Models (comma-separated, * wildcards; empty = all)<input type="text" value={models} onChange={(e) => setModels(e.target.value)} placeholder="qwen38, whisper-*" /></label>
+            <div className="row">
+              {["chat", "tts", "stt", "image"].map((m) => (
+                <label key={m} className="check"><input type="checkbox" checked={mods.includes(m)} onChange={(e) => setMods(e.target.checked ? [...mods, m] : mods.filter((x) => x !== m))} /><span>{m}</span></label>
+              ))}
+              <span className="small muted">(none ticked = all types)</span>
+            </div>
+            <label className="field">Requests per minute (empty = no limit)<input type="number" min={1} value={rpm} onChange={(e) => setRpm(e.target.value)} /></label>
+            <label className="check">
+              <input type="checkbox" checked={aliases} onChange={(e) => setAliases(e.target.checked)} />
+              <span>Map claude-* model ids to a local model for this key (off by default; replies always name the local model)</span>
+            </label>
+            {aliases && (
+              <label className="field">claude-* → <select value={aliasTarget} onChange={(e) => setAliasTarget(e.target.value)}>{chatNames.map((n) => <option key={n}>{n}</option>)}</select></label>
+            )}
+            {err && <div className="note error">{err}</div>}
+            <div className="row">
+              <button className="btn btn-primary" disabled={!name.trim()} onClick={create}>Create key</button>
+              <button className="btn" onClick={onClose}>Cancel</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
