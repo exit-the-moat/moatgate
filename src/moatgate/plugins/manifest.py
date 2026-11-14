@@ -79,6 +79,9 @@ class Topology(_M):
     load_min_source: str | None = None          # where load_min comes from (README, result file)
     reset_after_stop: Literal["never", "unclean", "always"] = "unclean"
     measured_on: list[str] = Field(default_factory=list)   # e.g. ["x16"]: warn on other slots
+    # Optional: this topology serves only these model names / needs only these weights (repos). Default: all.
+    model_names: list[str] | None = None
+    models: list[str] | None = None
 
     @model_validator(mode="after")
     def _links(self):
@@ -191,10 +194,29 @@ class Manifest(_M):
         names = [t.name for t in self.topologies]
         if len(names) != len(set(names)):
             raise ValueError("topology names must be unique")
+        repos = {w.repo for w in self.models}
+        for t in self.topologies:
+            extra = set(t.model_names or []) - set(self.model_names)
+            if extra:
+                raise ValueError(f"topology {t.name}: model names {sorted(extra)} are not in model_names")
+            missing = set(t.models or []) - repos
+            if missing:
+                raise ValueError(f"topology {t.name}: weights {sorted(missing)} are not in models")
         return self
 
     def topology(self, name: str) -> Topology | None:
         return next((t for t in self.topologies if t.name == name), None)
+
+    def names_of(self, t: Topology) -> list[str]:
+        return list(t.model_names) if t.model_names else list(self.model_names)
+
+    def weights_of(self, t: Topology | None) -> list[ModelWeights]:
+        if t is None or t.models is None:
+            return list(self.models)
+        return [w for w in self.models if w.repo in t.models]
+
+    def topologies_serving(self, name: str) -> list[Topology]:
+        return [t for t in self.topologies if name in self.names_of(t)]
 
     @property
     def greedy_only(self) -> bool:

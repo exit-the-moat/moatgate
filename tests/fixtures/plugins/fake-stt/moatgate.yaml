@@ -4,9 +4,10 @@ version: 1.0.0
 display_name: "Fake STT (test fixture)"
 modality: stt
 api: [POST /v1/audio/transcriptions]
-model_names: [fakestt]
+model_names: [fakestt, fakestt-small]
 runtime: {entry: [python, -m, moatgate_runner.fakes, --modality, stt]}
 topologies:
-  - {name: cpu, cards: 0, max_concurrency: 1, cpu_threads: 4, host_ram_gb: 3}
+  - {name: cpu, cards: 0, max_concurrency: 1, cpu_threads: 4, host_ram_gb: 3, model_names: [fakestt]}
+  - {name: cpu-small, cards: 0, max_concurrency: 1, cpu_threads: 2, model_names: [fakestt-small]}
 licence: {spdx: MIT}
 fake: true

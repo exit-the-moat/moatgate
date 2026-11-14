@@ -259,7 +259,8 @@ async def models(request: Request, p: Principal = Depends(require_admin)):
                           (insts[0].state if insts else "not_loaded"),
                           "instances": [i.key for i in insts], "created": c.registry.created(n),
                           "settings": json.loads(st["body"]) if st else {},
-                          "weights_ready": c.downloads.weights_ready(pl.id)[0]})
+                          "weights_ready": any(c.downloads.weights_ready(pl.id, t.name)[0]
+                                               for t in pl.manifest.topologies_serving(n))})
     return {"weights": c.downloads.declared(), "names": names, "hf_token_set": c.downloads.token_set(),
             "disk": _disk(c.settings.data_dir)}
 

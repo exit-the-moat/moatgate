@@ -3,14 +3,17 @@
 - Only models that an installed plugin declares can be downloaded (the core knows no model names).
 - The licence is shown first; the download starts only with a recorded acceptance (who, when, repo, revision, licence).
 - Fake mode: a timed fake download that writes a marker folder under ``/data/models/hf/<org>/<repo>@<revision>/``.
-- Real mode: TODO(phase 2) ``huggingface_hub.snapshot_download`` with the pinned revision and ``allow_patterns``,
-  resumable, then verify the files' hashes after ``sync`` (plan section 2: verify what's on disk, not the page cache).
+- Real mode: ``huggingface_hub.snapshot_download`` with the pinned revision and ``allow_patterns`` (resumable),
+  progress from the bytes on disk, then a sha256 check of every LFS file against HF's published hashes.
+  TODO(server): drop the page cache for the new files before hashing (plan section 2) on Linux.
 - The HF token for gated repos is write-only: stored in ``/data/secrets/hf_token`` (0600), never logged or returned.
 """
 
 from __future__ import annotations
 
 import asyncio
+import fnmatch
+import hashlib
 import logging
 import os
 import shutil
@@ -91,12 +94,13 @@ class Downloads:
                         "error=excluded.error, updated=excluded.updated",
                         (dl_key(repo, revision), repo, revision, state, progress, error, time.time()))
 
-    def weights_ready(self, plugin_id: str) -> tuple[bool, str]:
+    def weights_ready(self, plugin_id: str, topology: str | None = None) -> tuple[bool, str]:
         p = self.reg.get(plugin_id)
         if not p:
             return False, "plugin not installed"
         missing = []
-        for w in p.manifest.models:
+        t = p.manifest.topology(topology) if topology else None
+        for w in p.manifest.weights_of(t):
             st = self.state(w.repo, w.revision)
             if st["state"] != "downloaded":
                 missing.append(f"{w.repo} ({st['state'].replace('_', ' ')})")
@@ -110,7 +114,7 @@ class Downloads:
         if not e:
             raise APIError(404, "not_found_error", f"{repo}@{revision} is not declared by any installed plugin; "
                                                    "install a plugin that supports it first")
-        if e["state"] in ("downloading", "downloaded"):
+        if e["state"] in ("downloading", "verifying", "downloaded"):
             return e
         if not accept_licence:
             raise APIError(400, "invalid_request_error", f"accept the licence of {repo} ({e['licence']}) first",
@@ -151,15 +155,48 @@ class Downloads:
         (p / "FAKE_DOWNLOAD.txt").write_text(f"fake download of {repo}@{revision} (Moatgate fake mode)\n")
 
     async def _real(self, repo: str, revision: str, e: dict) -> None:
-        # TODO(phase 2): progress events per file, throttled; hash verification after sync; resumability check.
+        """huggingface_hub snapshot at the pinned revision (resumable), progress from the bytes on disk, then a
+        sha256 check of every LFS file against the hashes HF publishes (plan section 2)."""
         try:
-            from huggingface_hub import snapshot_download  # type: ignore
+            from huggingface_hub import HfApi, snapshot_download  # type: ignore
         except ImportError as ex:
             raise RuntimeError("huggingface_hub is not installed in this image") from ex
         token = self.token_path.read_text().strip() if self.token_set() else None
-        await asyncio.to_thread(snapshot_download, repo_id=repo, revision=revision,
-                                local_dir=str(self.path(repo, revision)), allow_patterns=e.get("allow_patterns"),
-                                token=token)
+        patterns = e.get("allow_patterns")
+        info = await asyncio.to_thread(HfApi().model_info, repo, revision=revision, files_metadata=True, token=token)
+        files = [f for f in info.siblings if not patterns or any(fnmatch.fnmatch(f.rfilename, pt) for pt in patterns)]
+        total = sum(f.size or 0 for f in files) or 1
+        self.db.execute("UPDATE downloads SET bytes_total=? WHERE key=?", (total, dl_key(repo, revision)))
+        target = self.path(repo, revision)
+        target.mkdir(parents=True, exist_ok=True)
+        job = asyncio.create_task(asyncio.to_thread(
+            snapshot_download, repo_id=repo, revision=info.sha or revision, local_dir=str(target),
+            allow_patterns=patterns, token=token))
+        while not job.done():
+            await asyncio.sleep(1.0)
+            have = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and ".cache" not in f.parts)
+            self._set(repo, revision, "downloading", min(0.99, have / total))
+        await job
+        self._set(repo, revision, "verifying", 0.99)
+        bad = await asyncio.to_thread(self._verify, target, files)
+        if bad:
+            raise RuntimeError(f"sha256 mismatch after download: {', '.join(bad[:5])}")
+
+    @staticmethod
+    def _verify(target: Path, files) -> list[str]:
+        bad = []
+        for f in files:
+            lfs = getattr(f, "lfs", None)
+            want = (lfs.sha256 if hasattr(lfs, "sha256") else (lfs or {}).get("sha256")) if lfs else None
+            if not want:
+                continue
+            h = hashlib.sha256()
+            with open(target / f.rfilename, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            if h.hexdigest() != want:
+                bad.append(f.rfilename)
+        return bad
 
     def cancel(self, repo: str, revision: str) -> bool:
         t = self._tasks.pop(dl_key(repo, revision), None)

@@ -293,3 +293,13 @@ def test_load_on_demand(client, admin):
     assert "faketts" in [m["id"] for m in client.get("/v1/models", headers=admin).json()["data"]]
     r = client.post("/v1/audio/speech", json={"model": "faketts", "input": "hi"}, headers=admin)
     assert r.status_code == 200 and r.content[:4] == b"RIFF"
+
+
+def test_topology_serves_its_own_model_names(loaded, admin):
+    ids = {m["id"] for m in loaded.get("/v1/models", headers=admin).json()["data"]}
+    assert "fakestt" in ids and "fakestt-small" not in ids  # only the `cpu` topology is loaded
+    r = loaded.post("/v1/audio/transcriptions", files={"file": ("a.wav", b"RIFF", "audio/wav")},
+                    data={"model": "fakestt-small"}, headers=admin)
+    assert r.status_code == 503
+    inst = loaded.app.state.core.controller.instances_for_model("fakestt")[0]
+    assert inst.model_names == ["fakestt"]

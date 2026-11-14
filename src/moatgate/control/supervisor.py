@@ -90,6 +90,10 @@ class Instance:
         return instance_key(self.plugin.id, self.topology.name, self.cards)
 
     @property
+    def model_names(self) -> list[str]:
+        return self.plugin.manifest.names_of(self.topology)
+
+    @property
     def base_url(self) -> str:
         return f"http://127.0.0.1:{self.port}"
 
@@ -108,7 +112,7 @@ class Instance:
             "key": self.key, "plugin": m.id, "plugin_version": m.version, "display_name": m.display_name,
             "modality": m.modality, "topology": self.topology.name, "cards": self.cards, "state": self.state,
             "phase": self.phase, "progress": round(self.progress, 3), "detail": self.detail,
-            "model_names": m.model_names, "api": m.api, "started_at": self.started_at, "ready_at": self.ready_at,
+            "model_names": self.model_names, "api": m.api, "started_at": self.started_at, "ready_at": self.ready_at,
             "accepting": self.accepting, "inflight": self.inflight, "waiting": self.waiting,
             "max_concurrency": self.topology.max_concurrency, "queue_depth": self.topology.queue_depth,
             "context": self.topology.context, "pid": self.proc.pid if self.proc else None,
@@ -172,7 +176,9 @@ class Supervisor:
             "TT_VISIBLE_DEVICES": ",".join(map(str, inst.cards)),
             "MOATGATE_TOPOLOGY": inst.topology.name,
             "MOATGATE_PLUGIN_ID": m.id,
-            "MOATGATE_MODEL_NAMES": ",".join(m.model_names),
+            "MOATGATE_MODEL_NAMES": ",".join(inst.model_names),
+            "MOATGATE_MODEL_PATHS": os.pathsep.join(str(s.models_dir / f"{w.repo}@{w.revision}")
+                                                    for w in m.weights_of(inst.topology)),
             "MOATGATE_CACHE_DIR": str(cache),
             "MOATGATE_MODELS_DIR": str(s.models_dir),
             "MOATGATE_OUTPUTS_DIR": str(s.outputs_dir),
@@ -183,6 +189,9 @@ class Supervisor:
         })
         if not inst.cards:
             env.pop("TT_VISIBLE_DEVICES", None)
+        if isinstance(inst.topology.cpu_threads, (int, float)):  # CPU thread limit from the manifest
+            n = str(int(inst.topology.cpu_threads))
+            env.update({"MOATGATE_CPU_THREADS": n, "OMP_NUM_THREADS": n})
         env.update(inst.topology.env)
         env.update(inst.extra_env)
         return env

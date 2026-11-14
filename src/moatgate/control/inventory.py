@@ -106,17 +106,35 @@ def fake_inventory(n_cards: int, links: str = "auto") -> Inventory:
                      host_ram_gb=FAKE_HOST_RAM_GB, fake=True, source=f"fake inventory ({n_cards} cards)")
 
 
-def detect_inventory() -> Inventory:
-    """Real hardware. TODO(phase 1a/2, needs cards): read `tt-smi -s` JSON (board id, PCIe, DRAM, firmware) and the
-    link graph; temperatures from tt-kmd hwmon sysfs if the p150a exposes them (plan section 2, telemetry)."""
-    ram = 0.0
+def host_ram_gb() -> float:
+    """Total host RAM in GB (Linux /proc/meminfo, Windows GlobalMemoryStatusEx); 0.0 if unknown."""
     try:
         with open("/proc/meminfo") as f:
             for line in f:
                 if line.startswith("MemTotal:"):
-                    ram = round(int(line.split()[1]) / 1024 / 1024, 1)
+                    return round(int(line.split()[1]) / 1024 / 1024, 1)
     except OSError:
         pass
+    if os.name == "nt":
+        import ctypes
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                        ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                        ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                        ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                        ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+        st = MEMORYSTATUSEX()
+        st.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            return round(st.ullTotalPhys / 1024 ** 3, 1)
+    return 0.0
+
+
+def detect_inventory() -> Inventory:
+    """Real hardware. TODO(phase 1a/2, needs cards): read `tt-smi -s` JSON (board id, PCIe, DRAM, firmware) and the
+    link graph; temperatures from tt-kmd hwmon sysfs if the p150a exposes them (plan section 2, telemetry)."""
+    ram = host_ram_gb()
     cards: list[Card] = []
     warnings = []
     if os.path.isdir("/dev/tenstorrent"):

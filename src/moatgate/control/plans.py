@@ -42,7 +42,7 @@ class Validation(BaseModel):
 
 
 def validate_plan(plan: Plan, reg: Registry, inv: Inventory,
-                  weights_ready: Callable[[str], tuple[bool, str]] | None = None) -> Validation:
+                  weights_ready: Callable[..., tuple[bool, str]] | None = None) -> Validation:
     errors: list[str] = []
     warnings: list[str] = []
     unmeasured: list[str] = []
@@ -76,7 +76,7 @@ def validate_plan(plan: Plan, reg: Registry, inv: Inventory,
             errors.append(f"{label}: needs {t.cards} linked cards; cards {a.cards} are not linked "
                           f"(linked pairs here: {pairs or 'none'})")
         if weights_ready:
-            ok, why = weights_ready(a.plugin)
+            ok, why = weights_ready(a.plugin, a.topology)
             if not ok:
                 errors.append(f"{label}: {why}")
         # card DRAM (hard, once measured)
@@ -107,7 +107,7 @@ def validate_plan(plan: Plan, reg: Registry, inv: Inventory,
         else:
             cpu_sum += float(t.cpu_threads)
     budget = inv.host_ram_gb - HOST_RAM_RESERVE_GB
-    if ram_sum > budget:
+    if inv.host_ram_gb > 0 and ram_sum > budget:
         warnings.append(f"host RAM: the plan needs {ram_sum:g} GB, {budget:g} GB available after a "
                         f"{HOST_RAM_RESERVE_GB:g} GB page-cache reserve (reserve size is a guess)"
                         + ("" if ram_known else "; some workloads unmeasured"))

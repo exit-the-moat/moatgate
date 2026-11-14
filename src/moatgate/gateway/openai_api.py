@@ -236,14 +236,41 @@ async def transcriptions(request: Request, p: Principal = Depends(get_principal)
         raise APIError(400, "invalid_request_error", "'model' is required", param="model")
     g = gw(request)
     t = await g.resolve(str(model), p, "stt", "POST /v1/audio/transcriptions")
-    data = {k: str(v) for k, v in form.multi_items() if k != "file"}
-    data["model"] = t.name
+    data: dict[str, list[str]] = {}
+    for k, v in form.multi_items():  # keep repeated fields (timestamp_granularities[])
+        if k != "file":
+            data.setdefault(k, []).append(str(v))
+    data["model"] = [t.name]
     content = await up.read()
-    async with g.slot(t.instance):
+    files = {"file": (up.filename or "audio", content, up.content_type or "application/octet-stream")}
+    inst = t.instance
+    if (data.get("stream") or ["false"])[0].lower() in ("true", "1"):
+        # streamed transcription: SSE events (transcript.text.delta ... transcript.text.done) passed through
+        await g.acquire(inst)
         try:
-            resp = await g.http.post(t.instance.base_url + "/v1/audio/transcriptions", data=data,
-                                     files={"file": (up.filename or "audio", content,
-                                                     up.content_type or "application/octet-stream")})
+            req = g.http.build_request("POST", inst.base_url + "/v1/audio/transcriptions", data=data, files=files)
+            resp = await g.http.send(req, stream=True)
+        except Exception as e:  # noqa: BLE001
+            g.release(inst)
+            raise APIError(502, "api_error", f"runner did not answer: {type(e).__name__}")
+        if resp.status_code >= 400:
+            await resp.aread()
+            await resp.aclose()
+            g.release(inst)
+            raise g.runner_error(resp)
+
+        async def gen():
+            try:
+                async for b in resp.aiter_bytes():
+                    yield b
+            finally:
+                await resp.aclose()
+                g.release(inst)
+
+        return StreamingResponse(gen(), media_type=resp.headers.get("content-type", "text/event-stream"))
+    async with g.slot(inst):
+        try:
+            resp = await g.http.post(inst.base_url + "/v1/audio/transcriptions", data=data, files=files)
         except Exception as e:  # noqa: BLE001
             raise APIError(502, "api_error", f"runner did not answer: {type(e).__name__}")
     if resp.status_code >= 400:

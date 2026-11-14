@@ -267,6 +267,7 @@ export default function Models({ state }: { state: StateInfo }) {
 function StateBadge({ w }: { w: Weight }) {
   if (w.state === "downloaded") return <span className="badge teal">✓ downloaded</span>;
   if (w.state === "downloading") return <span className="badge amber">downloading {Math.round(w.progress * 100)} %</span>;
+  if (w.state === "verifying") return <span className="badge amber">checking sha256</span>;
   if (w.state === "failed") return <span className="badge red">failed</span>;
   return <span className="badge amber">licence to accept</span>;
 }

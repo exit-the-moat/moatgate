@@ -80,14 +80,14 @@ class Gateway:
                     continue
                 if any(i.accepting and i.state == "ready" for i in self.core.controller.instances_for_model(n)):
                     out.append(n)
-                elif model_settings(self.core.db, n)["load_on_demand"] and self._on_demand_assignment(p):
+                elif model_settings(self.core.db, n)["load_on_demand"] and self._on_demand_assignment(p, n):
                     out.append(n)
         return out
 
     def presets_for(self, plugin_id: str) -> list[Plan]:
         return [pl for pl in self.core.plans.list() if any(a.plugin == plugin_id for a in pl.assignments)]
 
-    def _on_demand_assignment(self, p: Plugin) -> Assignment | None:
+    def _on_demand_assignment(self, p: Plugin, name: str | None = None) -> Assignment | None:
         """An assignment that loads the plugin without stopping anything: from a preset whose cards for this plugin
         are idle, or the plugin's CPU topology."""
         ctl = self.core.controller
@@ -96,10 +96,14 @@ class Gateway:
         busy = ctl.busy_cards()
         for pl in self.presets_for(p.id):
             for a in pl.assignments:
+                t = p.manifest.topology(a.topology)
+                if name and (t is None or name not in p.manifest.names_of(t)):
+                    continue
                 if a.plugin == p.id and not set(a.cards) & busy:
                     if ctl.validate(Plan(assignments=[*self._current(), a])).ok:
                         return a
-        cpu = next((t for t in p.manifest.topologies if t.cards == 0), None)
+        cpu = next((t for t in p.manifest.topologies if t.cards == 0
+                    and (not name or name in p.manifest.names_of(t))), None)
         if cpu:
             a = Assignment(plugin=p.id, topology=cpu.name, cards=[])
             if ctl.validate(Plan(assignments=[*self._current(), a])).ok:
@@ -132,7 +136,7 @@ class Gateway:
         # not loaded
         st = model_settings(self.core.db, name)
         if st["load_on_demand"]:
-            a = self._on_demand_assignment(p)
+            a = self._on_demand_assignment(p, name)
             if a:
                 return await self._load_on_demand(name, p, a)
         presets = self.presets_for(p.id)

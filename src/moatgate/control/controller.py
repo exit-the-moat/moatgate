@@ -135,7 +135,7 @@ class Controller:
 
     # ------------------------------------------------------------------ queries
     def instances_for_model(self, name: str) -> list[Instance]:
-        return [i for i in self.actual.values() if name in i.plugin.manifest.model_names]
+        return [i for i in self.actual.values() if name in i.model_names]
 
     def expected_load_s(self, plugin_id: str, topology: str) -> tuple[float | None, str]:
         """Last measured load of the same cache key, else the manifest's load_min (cold) as a hint."""
