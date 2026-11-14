@@ -30,7 +30,8 @@ class FetchError(Exception):
 
 
 def _git(*args: str, cwd: Path | None = None) -> str:
-    p = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, timeout=600)
+    p = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, timeout=600,
+                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
     if p.returncode:
         raise FetchError(f"git {' '.join(args)}: {p.stderr.decode(errors='replace').strip()[-400:]}")
     return p.stdout.decode(errors="replace")
