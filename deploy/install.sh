@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# One-time host install for Drawbridge (plan sections 7b/7c, decision 16):
+# One-time host install for Moatgate (plan sections 7b/7c, decision 16):
 #   - checks the host prerequisites (tt-kmd device nodes, 1 GB hugepages, rootful engine, minisign);
 #   - writes the Quadlet unit (podman) or compose.yaml + .env (docker), with the image pinned by digest;
-#   - installs the update helper (drawbridge-helper.sh + systemd path/service units).
+#   - installs the update helper (moatgate-helper.sh + systemd path/service units).
 #
-#   sudo deploy/install.sh --engine podman|docker --data /srv/drawbridge --digest sha256:<...> \
-#        [--port 8090] [--compose-dir /opt/drawbridge] [--index-url URL] [--pubkey FILE] [--dry-run]
+#   sudo deploy/install.sh --engine podman|docker --data /srv/moatgate --digest sha256:<...> \
+#        [--port 8090] [--compose-dir /opt/moatgate] [--index-url URL] [--pubkey FILE] [--dry-run]
 #
 # Nothing is pulled or started; the last lines print the commands to start it. --dry-run prints what would be
 # written without touching the host.
 set -euo pipefail
-ENGINE=""; DATA=""; DIGEST=""; PORT=8090; COMPOSE_DIR=/opt/drawbridge; INDEX_URL=""; PUBKEY=""; DRY=0
+ENGINE=""; DATA=""; DIGEST=""; PORT=8090; COMPOSE_DIR=/opt/moatgate; INDEX_URL=""; PUBKEY=""; DRY=0
 HERE="$(cd "$(dirname "$0")" && pwd)"
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +29,7 @@ done
 case "$ENGINE" in podman|docker) ;; *) echo "--engine podman|docker is required" >&2; exit 2;; esac
 [ -n "$DATA" ] || { echo "--data is required (a folder on a fast disk, e.g. the NVMe)" >&2; exit 2; }
 [ -n "$DIGEST" ] || { echo "--digest sha256:... is required (the image is always pinned by digest)" >&2; exit 2; }
-IMAGE="ghcr.io/exit-the-moat/drawbridge@$DIGEST"
+IMAGE="ghcr.io/exit-the-moat/moatgate@$DIGEST"
 
 say() { echo "[install] $*"; }
 put() {  # put <path> <mode>  (content on stdin)
@@ -53,9 +53,9 @@ GID=0; [ ${#devs[@]} -gt 0 ] && GID=$(stat -c %g "${devs[0]}")
 
 # ---- the unit
 if [ "$ENGINE" = podman ]; then
-  sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|^Volume=/srv/drawbridge:/data|Volume=$DATA:/data|" \
-      -e "s|^PublishPort=.*|PublishPort=127.0.0.1:$PORT:8090|" "$HERE/podman/drawbridge.container" \
-    | put /etc/containers/systemd/drawbridge.container 0644
+  sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|^Volume=/srv/moatgate:/data|Volume=$DATA:/data|" \
+      -e "s|^PublishPort=.*|PublishPort=127.0.0.1:$PORT:8090|" "$HERE/podman/moatgate.container" \
+    | put /etc/containers/systemd/moatgate.container 0644
 else
   { sed -n '1,/^    devices:/{/^    devices:/!p;}' "$HERE/docker/compose.yaml"
     if [ ${#devs[@]} -gt 0 ]; then
@@ -65,21 +65,21 @@ else
       echo "    devices: []                                   # no cards found at install time"
     fi
     sed -n '/^    volumes:/,$p' "$HERE/docker/compose.yaml"; } | put "$COMPOSE_DIR/compose.yaml" 0644
-  printf 'DRAWBRIDGE_IMAGE=%s\nDRAWBRIDGE_DATA=%s\nDRAWBRIDGE_PORT=%s\nTT_DEVICE_GID=%s\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
+  printf 'MOATGATE_IMAGE=%s\nMOATGATE_DATA=%s\nMOATGATE_PORT=%s\nTT_DEVICE_GID=%s\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
     | put "$COMPOSE_DIR/.env" 0600
 fi
 
 # ---- the update helper
-put /usr/local/libexec/drawbridge-helper.sh 0755 < "$HERE/helper/drawbridge-helper.sh"
-[ -z "$PUBKEY" ] || put /etc/drawbridge/index.pub 0644 < "$PUBKEY"
+put /usr/local/libexec/moatgate-helper.sh 0755 < "$HERE/helper/moatgate-helper.sh"
+[ -z "$PUBKEY" ] || put /etc/moatgate/index.pub 0644 < "$PUBKEY"
 sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" -e "s|@COMPOSE_DIR@|$COMPOSE_DIR|g" -e "s|@INDEX_URL@|$INDEX_URL|g" \
-    -e "s|@PORT@|$PORT|g" "$HERE/helper/drawbridge-helper.service" | put /etc/systemd/system/drawbridge-helper.service 0644
-sed -e "s|@DATA@|$DATA|g" "$HERE/helper/drawbridge-helper.path" | put /etc/systemd/system/drawbridge-helper.path 0644
+    -e "s|@PORT@|$PORT|g" "$HERE/helper/moatgate-helper.service" | put /etc/systemd/system/moatgate-helper.service 0644
+sed -e "s|@DATA@|$DATA|g" "$HERE/helper/moatgate-helper.path" | put /etc/systemd/system/moatgate-helper.path 0644
 
 say "done. Start it with:"
 if [ "$ENGINE" = podman ]; then
-  echo "  systemctl daemon-reload && systemctl start drawbridge && systemctl enable --now drawbridge-helper.path"
+  echo "  systemctl daemon-reload && systemctl start moatgate && systemctl enable --now moatgate-helper.path"
 else
-  echo "  systemctl daemon-reload && (cd $COMPOSE_DIR && docker compose up -d --wait) && systemctl enable --now drawbridge-helper.path"
+  echo "  systemctl daemon-reload && (cd $COMPOSE_DIR && docker compose up -d --wait) && systemctl enable --now moatgate-helper.path"
 fi
 echo "  The admin password is printed once in the container log at first start."

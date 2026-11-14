@@ -1,7 +1,0 @@
-[Unit]
-Description=Drawbridge update helper (answers /data/control/update-request)
-After=network-online.target
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/libexec/drawbridge-helper.sh --engine @ENGINE@ --data @DATA@ --compose-dir @COMPOSE_DIR@ --index-url @INDEX_URL@ --port @PORT@ --once

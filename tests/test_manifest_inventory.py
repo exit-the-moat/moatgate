@@ -1,19 +1,19 @@
 import pytest
 import yaml
 
-from drawbridge.control.inventory import fake_inventory
-from drawbridge.plugins.manifest import Manifest, ManifestError, load_manifest
+from moatgate.control.inventory import fake_inventory
+from moatgate.plugins.manifest import Manifest, ManifestError, load_manifest
 
 from conftest import FIXTURES
 
 
 def base():
-    return yaml.safe_load((FIXTURES / "plugins" / "fake-chat" / "drawbridge.yaml").read_text())
+    return yaml.safe_load((FIXTURES / "plugins" / "fake-chat" / "moatgate.yaml").read_text())
 
 
 def test_fixture_manifests_load():
     for d in (FIXTURES / "plugins").iterdir():
-        m = load_manifest(d / "drawbridge.yaml")
+        m = load_manifest(d / "moatgate.yaml")
         assert m.id == d.name
 
 
@@ -29,7 +29,7 @@ def test_fixture_manifests_load():
 def test_manifest_rejects(tmp_path, patch, msg):
     d = base()
     d.update(patch)
-    p = tmp_path / "drawbridge.yaml"
+    p = tmp_path / "moatgate.yaml"
     p.write_text(yaml.safe_dump(d))
     with pytest.raises(ManifestError) as e:
         load_manifest(p)

@@ -17,7 +17,7 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
       <header className="page-head">
         <div>
           <h1>Settings</h1>
-          <p className="sub">Admin password, voice references, and what Drawbridge detected on this host.</p>
+          <p className="sub">Admin password, voice references, and what Moatgate detected on this host.</p>
         </div>
         <button className="btn" onClick={() => api("/api/auth/logout", { method: "POST" }).finally(onLogout)}>Sign out</button>
       </header>

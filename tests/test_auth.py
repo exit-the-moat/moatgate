@@ -1,5 +1,5 @@
-from drawbridge.auth import hash_password, verify_password
-from drawbridge.log import redact
+from moatgate.auth import hash_password, verify_password
+from moatgate.log import redact
 
 from conftest import ADMIN_PW
 
@@ -28,10 +28,10 @@ def test_login_session_and_csrf(client):
     assert client.get("/api/auth/me").json()["via"] == "session"
     # state-changing call with the cookie but without the CSRF header is refused
     assert client.post("/api/keys", json={"name": "x"}).status_code == 403
-    r = client.post("/api/keys", json={"name": "x"}, headers={"x-drawbridge-csrf": "1"})
+    r = client.post("/api/keys", json={"name": "x"}, headers={"x-moatgate-csrf": "1"})
     assert r.status_code == 201
-    assert r.json()["key"].startswith("sk-dbr-")
-    client.post("/api/auth/logout", headers={"x-drawbridge-csrf": "1"})
+    assert r.json()["key"].startswith("sk-mg-")
+    client.post("/api/auth/logout", headers={"x-moatgate-csrf": "1"})
     assert client.get("/api/auth/me").status_code == 401
 
 
@@ -61,5 +61,5 @@ def test_rate_limit(client, admin):
 
 
 def test_redaction():
-    s = redact("key sk-dbr-0123abcd-SECRETsecret_xyz and hf_abcdefghijklmnop")
+    s = redact("key sk-mg-0123abcd-SECRETsecret_xyz and hf_abcdefghijklmnop")
     assert "SECRET" not in s and "hf_abcdefgh" not in s

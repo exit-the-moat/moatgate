@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from drawbridge.gateway.toolparse import StopWatcher, StreamParser, parse_text
+from moatgate.gateway.toolparse import StopWatcher, StreamParser, parse_text
 
 from helpers import CHAT1, IMG1, STT, TTS1, apply, download_all
 
@@ -51,7 +51,7 @@ def test_openai_chat_nonstream_and_greedy_policy(loaded, admin):
     loaded.put("/api/models/fakechat/settings", json={"sampling_policy_openai": "clamp"}, headers=admin)
     r = loaded.post("/v1/chat/completions", json={"model": "fakechat", "temperature": 0.7,
                                                   "messages": [{"role": "user", "content": "x"}]}, headers=admin)
-    assert r.status_code == 200 and "forced to 0" in r.headers["drawbridge-warning"]
+    assert r.status_code == 200 and "forced to 0" in r.headers["moatgate-warning"]
 
 
 def test_openai_chat_stream_and_tools(loaded, admin):
@@ -144,7 +144,7 @@ def test_anthropic_messages_nonstream(loaded, admin):
     d = r.json()
     assert d["type"] == "message" and d["model"] == "fakechat" and d["stop_reason"] == "end_turn"
     assert d["content"][0]["type"] == "text" and d["id"].startswith("msg_")
-    assert "forced to 0" in r.headers["drawbridge-warning"]  # Anthropic default policy: clamp + warn
+    assert "forced to 0" in r.headers["moatgate-warning"]  # Anthropic default policy: clamp + warn
     assert d["usage"]["input_tokens"] > 0
 
 
@@ -153,8 +153,8 @@ def test_anthropic_header_rules(loaded, admin):
     assert loaded.post("/v1/messages", json=body, headers=admin).status_code == 400
     r = loaded.post("/v1/messages", json=body, headers={**admin, "anthropic-version": "1999-01-01",
                                                         "anthropic-beta": "some-beta"})
-    assert r.status_code == 200 and "unknown anthropic-version" in r.headers["drawbridge-warning"]
-    assert "some-beta" in r.headers["drawbridge-warning"]
+    assert r.status_code == 200 and "unknown anthropic-version" in r.headers["moatgate-warning"]
+    assert "some-beta" in r.headers["moatgate-warning"]
 
 
 def test_anthropic_tools_stop_thinking(loaded, admin):
@@ -178,11 +178,11 @@ def test_anthropic_tools_stop_thinking(loaded, admin):
     assert r.status_code == 200
     # stop sequence
     r = loaded.post("/v1/messages", headers=h, json={"model": "fakechat", "max_tokens": 200,
-                                                     "stop_sequences": ["Drawbridge"],
+                                                     "stop_sequences": ["Moatgate"],
                                                      "messages": [{"role": "user", "content": "hi"}]})
     d = r.json()
-    assert d["stop_reason"] == "stop_sequence" and d["stop_sequence"] == "Drawbridge"
-    assert "Drawbridge" not in d["content"][0]["text"]
+    assert d["stop_reason"] == "stop_sequence" and d["stop_sequence"] == "Moatgate"
+    assert "Moatgate" not in d["content"][0]["text"]
     # thinking
     r = loaded.post("/v1/messages", headers=h, json={"model": "fakechat", "max_tokens": 200,
                                                      "thinking": {"type": "enabled", "budget_tokens": 1024},
@@ -219,7 +219,7 @@ def test_count_tokens(loaded, admin):
 def test_models_listing_shapes_and_dispatch(loaded, admin):
     o = loaded.get("/v1/models", headers=admin).json()
     assert o["object"] == "list" and {m["id"] for m in o["data"]} == {"fakechat", "fakeimage", "fakestt"}
-    assert o["data"][0]["object"] == "model" and "drawbridge" in o["data"][0]
+    assert o["data"][0]["object"] == "model" and "moatgate" in o["data"][0]
     a = loaded.get("/v1/models", headers={**admin, **AV}).json()
     assert [m["id"] for m in a["data"]] == ["fakechat"]  # chat only
     assert a["data"][0]["type"] == "model" and a["data"][0]["max_input_tokens"] == 40960
@@ -237,7 +237,7 @@ def test_models_listing_shapes_and_dispatch(loaded, admin):
 
 def test_anthropic_pagination(loaded, admin):
     gw = loaded.app.state.core.gateway
-    import drawbridge.gateway.anthropic_api as aa
+    import moatgate.gateway.anthropic_api as aa
     fake = [{"type": "model", "id": f"m{i}", "display_name": f"m{i}", "created_at": f"2026-11-1{i}T00:00:00Z"}
             for i in range(4)]
     orig = aa._sorted_models

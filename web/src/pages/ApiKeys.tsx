@@ -42,13 +42,13 @@ export default function ApiKeys({ state }: { state: StateInfo }) {
   const chatModel = state.instances.find((i) => i.modality === "chat")?.model_names[0] ?? "<model>";
 
   const py = `from openai import OpenAI
-client = OpenAI(base_url="${origin}/v1", api_key="sk-dbr-…")
+client = OpenAI(base_url="${origin}/v1", api_key="sk-mg-…")
 r = client.chat.completions.create(
     model="${chatModel}",
     messages=[{"role": "user", "content": "Hi"}])
 
 import anthropic   # Messages-API-compatible; answers come from the local model
-a = anthropic.Anthropic(base_url="${origin}", api_key="sk-dbr-…")
+a = anthropic.Anthropic(base_url="${origin}", api_key="sk-mg-…")
 a.messages.create(model="${chatModel}", max_tokens=256,
                   messages=[{"role": "user", "content": "Hi"}])`;
 
@@ -57,7 +57,7 @@ a.messages.create(model="${chatModel}", max_tokens=256,
       <header className="page-head">
         <div>
           <h1>API, keys &amp; access</h1>
-          <p className="sub">OpenAI- and Messages-API-compatible endpoints for every running workload. Point an OpenAI or Anthropic SDK, or your own code, at it. Drawbridge is not Claude: answers come from the local models.</p>
+          <p className="sub">OpenAI- and Messages-API-compatible endpoints for every running workload. Point an OpenAI or Anthropic SDK, or your own code, at it. Moatgate is not Claude: answers come from the local models.</p>
         </div>
       </header>
 
@@ -143,7 +143,7 @@ a.messages.create(model="${chatModel}", max_tokens=256,
             <div key={t} className="tile grow" style={{ minWidth: 220 }}><strong>{t}</strong><span className="small muted">{d}</span></div>
           ))}
         </div>
-        <p className="small muted">Today Drawbridge has one admin (password + API keys). Every request already carries a principal, so accounts plug in later without changing the API.</p>
+        <p className="small muted">Today Moatgate has one admin (password + API keys). Every request already carries a principal, so accounts plug in later without changing the API.</p>
       </section>
 
       {show && <NewKey state={state} onClose={() => setShow(false)} onCreated={(k) => { setCreated(k); keys.reload(); }} created={created} />}

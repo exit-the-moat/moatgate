@@ -82,7 +82,7 @@ function Login({ onDone }: { onDone: () => void }) {
           <div className="brand-mark" aria-hidden="true">↗</div>
           <div className="col" style={{ gap: 0 }}>
             <span className="brand-name"><b>EXIT</b> THE MOAT</span>
-            <span className="brand-sub">Drawbridge</span>
+            <span className="brand-sub">Moatgate</span>
           </div>
         </div>
         <label className="field">
@@ -121,7 +121,7 @@ export default function App() {
           <div className="brand-mark" aria-hidden="true">↗</div>
           <div className="col" style={{ gap: 0 }}>
             <span className="brand-name"><b>EXIT</b> THE MOAT</span>
-            <span className="brand-sub">Drawbridge{state.data?.fake ? " · fake mode" : ""}</span>
+            <span className="brand-sub">Moatgate{state.data?.fake ? " · fake mode" : ""}</span>
           </div>
         </div>
         {NAV.map(([id, label]) => (
@@ -142,7 +142,7 @@ export default function App() {
         </div>
       </nav>
       <main className="main">
-        {state.error && !state.data && <div className="note error">Can't reach Drawbridge: {state.error}</div>}
+        {state.error && !state.data && <div className="note error">Can't reach Moatgate: {state.error}</div>}
         {state.data && page === "plan" && <CardPlan state={state.data} reload={state.reload} />}
         {page === "switch" && <Switching id={args[0]} />}
         {state.data && page === "models" && <Models state={state.data} />}

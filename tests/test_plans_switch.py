@@ -1,6 +1,6 @@
 import json
 
-from drawbridge.control.plans import Plan
+from moatgate.control.plans import Plan
 
 from helpers import CHAT1, CHAT2, IMG1, STT, TTS1, apply, download_all, wait_switch
 
@@ -47,7 +47,7 @@ def test_unclean_stop_triggers_group_reset(client, admin):
     download_all(client, admin)
     ctl = client.app.state.core.controller
     sw = client.portal.call(ctl.apply, Plan(assignments=[CHAT2]), "admin",
-                            {"fake-chat:2card:0+1": {"DRAWBRIDGE_FAKE_UNCLEAN_STOP": "1"}})
+                            {"fake-chat:2card:0+1": {"MOATGATE_FAKE_UNCLEAN_STOP": "1"}})
     s = wait_switch(client, admin, sw.id)
     assert s["state"] == "done"
     s = apply(client, admin, [CHAT1, IMG1])
@@ -62,7 +62,7 @@ def test_open_failure_reset_and_retry(client, admin):
     download_all(client, admin)
     ctl = client.app.state.core.controller
     sw = client.portal.call(ctl.apply, Plan(assignments=[CHAT1]), "admin",
-                            {"fake-chat:1card:0": {"DRAWBRIDGE_FAKE_FAIL_OPEN": "1"}})
+                            {"fake-chat:1card:0": {"MOATGATE_FAKE_FAIL_OPEN": "1"}})
     s = wait_switch(client, admin, sw.id)
     assert s["state"] == "done", s["log"]
     assert any("known device-open failure" in line for line in s["log"])
@@ -75,7 +75,7 @@ def test_double_failure_rolls_back(client, admin):
     assert s["state"] == "done"
     ctl = client.app.state.core.controller
     sw = client.portal.call(ctl.apply, Plan(assignments=[CHAT1]), "admin",
-                            {"fake-chat:1card:0": {"DRAWBRIDGE_FAKE_FAIL_OPEN": "5"}})
+                            {"fake-chat:1card:0": {"MOATGATE_FAKE_FAIL_OPEN": "5"}})
     s = wait_switch(client, admin, sw.id)
     assert s["state"] == "rolled_back", s["log"]
     keys = {i["key"] for i in client.get("/api/instances", headers=admin).json()["data"]}

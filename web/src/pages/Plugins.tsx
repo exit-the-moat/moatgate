@@ -65,12 +65,12 @@ export default function Plugins({ state, reloadState }: { state: StateInfo; relo
       </header>
 
       {u && (newest || updating || u.state.result) && (
-        <section aria-label="Drawbridge update" className="panel" style={{ border: "1px solid var(--amber-line)" }}>
+        <section aria-label="Moatgate update" className="panel" style={{ border: "1px solid var(--amber-line)" }}>
           {newest && !updating && (
             <div className="row" style={{ justifyContent: "space-between" }}>
               <div className="col" style={{ gap: 4 }}>
-                <span className="label amber">Drawbridge update available</span>
-                <strong style={{ fontSize: 18 }}>Drawbridge {newest.version} ({newest.date})</strong>
+                <span className="label amber">Moatgate update available</span>
+                <strong style={{ fontSize: 18 }}>Moatgate {newest.version} ({newest.date})</strong>
                 <span className="small muted">You run {u.current}. Models, plugins and settings stay on /data; a backup is taken first and the old version is kept for rollback.</span>
                 {newest.impact.incompatible_plugins.length > 0 && <span className="small amber">Becomes incompatible: {newest.impact.incompatible_plugins.join(", ")}</span>}
                 {newest.impact.base_image_change && (

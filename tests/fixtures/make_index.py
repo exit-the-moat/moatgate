@@ -6,8 +6,8 @@
 import json
 from pathlib import Path
 
-from drawbridge.minisign import generate_test_keypair, sign
-from drawbridge.store.fetch import manifest_sha256, tree_hash_dir
+from moatgate.minisign import generate_test_keypair, sign
+from moatgate.store.fetch import manifest_sha256, tree_hash_dir
 
 ROOT = Path(__file__).resolve().parent
 KEYS = ROOT.parent / "keys"
@@ -27,13 +27,13 @@ def main() -> None:
         "generated": "fixture",
         "plugins": [{
             "id": "fake-echo", "name": "Fake echo chat", "summary": "store fixture", "modality": "chat",
-            "repo": "https://example.invalid/drawbridge-plugin-fake-echo", "maintainer": "tests",
+            "repo": "https://example.invalid/moatgate-plugin-fake-echo", "maintainer": "tests",
             "trust": "community", "code_licence": "Apache-2.0",
             "models": [],
             "releases": [{
                 "version": "1.1.0", "tag": "v1.1.0", "commit": None,
-                "tree_sha256": tree_hash_dir(src), "manifest_sha256": manifest_sha256(src / "drawbridge.yaml"),
-                "plugin_api": 1, "drawbridge": ">=0.1", "runtime": "none", "boards": [],
+                "tree_sha256": tree_hash_dir(src), "manifest_sha256": manifest_sha256(src / "moatgate.yaml"),
+                "plugin_api": 1, "moatgate": ">=0.1", "runtime": "none", "boards": [],
                 "topologies": [{"name": "1card", "cards": 1, "card_dram_gb": "unmeasured",
                                 "host_ram_gb": "unmeasured"},
                                {"name": "cpu", "cards": 0, "host_ram_gb": 1}],

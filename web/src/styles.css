@@ -1,4 +1,4 @@
-/* Drawbridge UI: Exit the Moat brand colours (navy #012243 / #011a33, teal #12D5D1, amber #FEB41F, cream #F8F6E9).
+/* Moatgate UI: Exit the Moat brand colours (navy #012243 / #011a33, teal #12D5D1, amber #FEB41F, cream #F8F6E9).
    IBM Plex is used when installed; it is not loaded from a CDN (a self-hosted box shouldn't call Google). */
 :root {
   --bg: #011a33;

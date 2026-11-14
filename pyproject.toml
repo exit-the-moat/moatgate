@@ -3,7 +3,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "drawbridge"
+name = "moatgate"
 version = "0.1.0.dev0"
 description = "One container with a web UI that runs AI workloads on Tenstorrent cards (OpenAI- and Messages-API-compatible)."
 readme = "README.md"
@@ -23,13 +23,13 @@ dependencies = [
 test = ["pytest>=8", "openai>=1.40", "anthropic>=0.40"]
 
 [project.scripts]
-drawbridge = "drawbridge.__main__:main"
+moatgate = "moatgate.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-drawbridge = ["static/**/*", "migrations/*.sql", "keys/*.pub"]
+moatgate = ["static/**/*", "migrations/*.sql", "keys/*.pub"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

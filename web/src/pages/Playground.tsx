@@ -379,7 +379,7 @@ function Transcribe({ state }: { state: StateInfo }) {
 function ImageGen({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "image");
   const [model, setModel] = useState(models[0]?.name ?? "");
-  const [prompt, setPrompt] = useState("A drawbridge over a glowing teal moat at sunrise, circuit-board castle");
+  const [prompt, setPrompt] = useState("A moatgate over a glowing teal moat at sunrise, circuit-board castle");
   const [size, setSize] = useState("1024x1024");
   const [seed, setSeed] = useState(0);
   const [n, setN] = useState(1);

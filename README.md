@@ -1,12 +1,12 @@
-# Drawbridge
+# Moatgate
 
 One container with a web UI that runs AI workloads (chat/code LLMs, text to speech, speech to text, images, later
 video) on 1, 2 or 4 Tenstorrent cards: split the cards between workloads, switch plans in one click, and talk to
 everything through **OpenAI-compatible** and **Messages-API-compatible** HTTP APIs. Workloads are plugins from their
-own repositories, listed in a minisign-signed index, reviewed before anything runs. Drawbridge updates itself through
+own repositories, listed in a minisign-signed index, reviewed before anything runs. Moatgate updates itself through
 a small host helper with automatic rollback.
 
-From the YouTube channel [Exit the Moat](https://www.youtube.com/@ExitTheMoat). Drawbridge is not affiliated with
+From the YouTube channel [Exit the Moat](https://www.youtube.com/@ExitTheMoat). Moatgate is not affiliated with
 Tenstorrent, OpenAI or Anthropic. It is API-compatible with the Messages API; it is not Claude, and answers always
 come from the local models.
 
@@ -37,22 +37,22 @@ Python 3.10+ and Node 20+:
 
 ```sh
 python -m venv .venv && .venv/bin/pip install -e ".[test]"      # Windows: .venv\Scripts\pip
-(cd web && npm ci && npm run build)                               # builds the UI into src/drawbridge/static
-DRAWBRIDGE_FAKE=1 DRAWBRIDGE_DATA=.data DRAWBRIDGE_ADMIN_PASSWORD=dev-admin-pw .venv/bin/python -m drawbridge
+(cd web && npm ci && npm run build)                               # builds the UI into src/moatgate/static
+MOATGATE_FAKE=1 MOATGATE_DATA=.data MOATGATE_ADMIN_PASSWORD=dev-admin-pw .venv/bin/python -m moatgate
 # open http://127.0.0.1:8090 and sign in with dev-admin-pw
 ```
 
-`scripts/dev-fake.sh` does the same with the sibling plugin repos as local plugins and the signed index of the sibling `drawbridge-index` repo. Without
-`DRAWBRIDGE_ADMIN_PASSWORD`, a password and an admin API key are generated at first start and printed once in the log.
+`scripts/dev-fake.sh` does the same with the sibling plugin repos as local plugins and the signed index of the sibling `moatgate-index` repo. Without
+`MOATGATE_ADMIN_PASSWORD`, a password and an admin API key are generated at first start and printed once in the log.
 
 Point any OpenAI or Anthropic client at it:
 
 ```python
 from openai import OpenAI
-OpenAI(base_url="http://127.0.0.1:8090/v1", api_key="sk-dbr-...").models.list()
+OpenAI(base_url="http://127.0.0.1:8090/v1", api_key="sk-mg-...").models.list()
 
 import anthropic
-anthropic.Anthropic(base_url="http://127.0.0.1:8090", api_key="sk-dbr-...").models.list()
+anthropic.Anthropic(base_url="http://127.0.0.1:8090", api_key="sk-mg-...").models.list()
 ```
 
 ## Run it on a server
@@ -64,7 +64,7 @@ done; see the Dockerfile.
 
 | | podman (primary) | Docker Engine + Compose |
 |---|---|---|
-| Unit | Quadlet `drawbridge.container` | `compose.yaml` + `.env` |
+| Unit | Quadlet `moatgate.container` | `compose.yaml` + `.env` |
 | Card devices | `AddDevice=/dev/tenstorrent` | explicit `/dev/tenstorrent/<n>` list |
 | memlock | default | `ulimits: memlock: -1` (guess: required) |
 | Stop timeout | `StopTimeout=150` | `stop_grace_period: 150s` |
@@ -75,12 +75,12 @@ done; see the Dockerfile.
 
 ```sh
 .venv/bin/pytest -q                  # unit, API and official-SDK tests against fake mode
-(cd web && npm run dev)              # UI with hot reload, proxied to a running Drawbridge on :8090
+(cd web && npm run dev)              # UI with hot reload, proxied to a running Moatgate on :8090
 ```
 
-Layout: `src/drawbridge/` (control plane: `control/` plans, supervisor, switch state machine; `gateway/` both API
+Layout: `src/moatgate/` (control plane: `control/` plans, supervisor, switch state machine; `gateway/` both API
 families; `store/` downloads, index, fetch, fit, plugin store, updater; `api/` management routes),
-`src/drawbridge_runner/` (the helper library plugin adapters use, plus generic fake runners), `web/` (React UI),
+`src/moatgate_runner/` (the helper library plugin adapters use, plus generic fake runners), `web/` (React UI),
 `deploy/` (Dockerfile entrypoint, compose, Quadlet, install script, host helper), `docs/`.
 
 Licence: Apache-2.0. Third-party licences of image contents go under `/licenses` in the image.

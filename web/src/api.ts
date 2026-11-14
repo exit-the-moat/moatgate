@@ -1,4 +1,4 @@
-// Thin client for Drawbridge's management API (/api/*) and the OpenAI routes the playground uses.
+// Thin client for Moatgate's management API (/api/*) and the OpenAI routes the playground uses.
 // The UI authenticates with the session cookie; state-changing calls send the CSRF header the backend requires.
 
 export class ApiError extends Error {
@@ -11,7 +11,7 @@ export class ApiError extends Error {
   }
 }
 
-const CSRF = { "x-drawbridge-csrf": "1" };
+const CSRF = { "x-moatgate-csrf": "1" };
 
 function errorMessage(body: any, fallback: string): string {
   if (!body) return fallback;
@@ -38,7 +38,7 @@ export async function api<T = any>(path: string, opts: { method?: string; body?:
 
 export async function apiRaw(path: string, init: RequestInit): Promise<Response> {
   const headers = new Headers(init.headers);
-  headers.set("x-drawbridge-csrf", "1");
+  headers.set("x-moatgate-csrf", "1");
   const r = await fetch(path, { ...init, headers, credentials: "same-origin" });
   if (!r.ok) {
     const data = await r.json().catch(() => null);

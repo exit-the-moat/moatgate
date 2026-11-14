@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRIPT = ROOT / "deploy" / "helper" / "drawbridge-helper.sh"
+SCRIPT = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
 bash = shutil.which("bash")
 
 
@@ -22,7 +22,7 @@ def test_helper_fake_engine(tmp_path, with_backup, expect):
     backup = tmp_path / "backup"
     if with_backup:
         backup.mkdir()
-        sqlite3.connect(backup / "drawbridge.sqlite").close()
+        sqlite3.connect(backup / "moatgate.sqlite").close()
     req = {"id": "r1", "action": "update", "version": "0.2.0", "digest": "sha256:" + "a" * 64,
            "backup": backup.as_posix()}
     (data / "control" / "update-request").write_text(json.dumps(req))

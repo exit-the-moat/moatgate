@@ -1,10 +1,10 @@
-# Drawbridge on Docker Engine + Compose (plan section 7c). Rootful engine only.
+# Moatgate on Docker Engine + Compose (plan section 7c). Rootful engine only.
 # deploy/install.sh --engine docker writes .env next to this file (image digest, data path, device gid) and the
 # device list below. Docker + cards is "supported, not yet verified on cards".
-name: drawbridge
+name: moatgate
 services:
-  drawbridge:
-    image: ${DRAWBRIDGE_IMAGE:?set in .env}       # ghcr.io/exit-the-moat/drawbridge@sha256:... (pinned by digest)
+  moatgate:
+    image: ${MOATGATE_IMAGE:?set in .env}       # ghcr.io/exit-the-moat/moatgate@sha256:... (pinned by digest)
     init: true                                    # tini as PID 1 (signal forwarding to runners)
     restart: unless-stopped
     stop_grace_period: 150s                       # clean mesh close needs time (serve.sh waits 120 s)
@@ -13,7 +13,7 @@ services:
       - /dev/tenstorrent/1:/dev/tenstorrent/1
     volumes:
       - /dev/hugepages-1G:/dev/hugepages-1G
-      - ${DRAWBRIDGE_DATA:?set in .env}:/data
+      - ${MOATGATE_DATA:?set in .env}:/data
       - /etc/localtime:/etc/localtime:ro
     ipc: host                                     # as in every episode run (--ipc=host)
     security_opt:
@@ -24,9 +24,9 @@ services:
     group_add:
       - ${TT_DEVICE_GID:-0}                       # gid of /dev/tenstorrent/* on this host
     ports:
-      - "127.0.0.1:${DRAWBRIDGE_PORT:-8090}:8090" # localhost by default; expose via the host's reverse proxy
+      - "127.0.0.1:${MOATGATE_PORT:-8090}:8090" # localhost by default; expose via the host's reverse proxy
     environment:
-      DRAWBRIDGE_DATA: /data
+      MOATGATE_DATA: /data
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 15s

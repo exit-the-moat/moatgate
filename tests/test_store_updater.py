@@ -5,8 +5,8 @@ from pathlib import Path
 
 import pytest
 
-from drawbridge.minisign import MinisignError, generate_test_keypair, load_public_key, sign, verify
-from drawbridge.store.fetch import FetchError, fetch_git, tree_hash_dir, tree_hash_git
+from moatgate.minisign import MinisignError, generate_test_keypair, load_public_key, sign, verify
+from moatgate.store.fetch import FetchError, fetch_git, tree_hash_dir, tree_hash_git
 
 from conftest import FIXTURES
 from helpers import CHAT1, apply, download_all
@@ -33,7 +33,7 @@ def test_minisign_roundtrip_and_tamper():
 def test_git_fetch_and_tree_hash(tmp_path):
     src = tmp_path / "repo"
     src.mkdir()
-    (src / "drawbridge.yaml").write_bytes(b"id: x\n")  # bytes: no CRLF conversion on Windows
+    (src / "moatgate.yaml").write_bytes(b"id: x\n")  # bytes: no CRLF conversion on Windows
     (src / "a.txt").write_bytes(b"a\n")
     g = lambda *a: subprocess.run(["git", *a], cwd=src, check=True, capture_output=True)  # noqa: E731
     g("init", "-q")
@@ -110,7 +110,7 @@ def test_updater_flow_with_fake_helper(client, admin):
             break
         time.sleep(0.05)
     assert st["result"]["status"] == "rolled_back"
-    assert Path(st["backup"], "drawbridge.sqlite").is_file()
+    assert Path(st["backup"], "moatgate.sqlite").is_file()
     assert client.get("/api/instances", headers=admin).json()["data"] == []  # drained + stopped cleanly first
     r = client.post("/api/updates/apply", json={"version": "0.2.0", "reapply_plan": True}, headers=admin)
     for _ in range(400):
@@ -124,7 +124,7 @@ def test_updater_flow_with_fake_helper(client, admin):
 
 
 def test_voices_need_consent(client, admin):
-    from drawbridge_runner.fakes import sine_wav
+    from moatgate_runner.fakes import sine_wav
     wav = sine_wav(0.2)
     r = client.post("/api/voices", files={"file": ("v.wav", wav, "audio/wav")},
                     data={"transcript": "hello", "name": "Test Voice"}, headers=admin)
@@ -136,8 +136,8 @@ def test_voices_need_consent(client, admin):
 
 
 def test_real_keypair_format_and_shipped_key():
-    from drawbridge.minisign import generate_keypair
-    from drawbridge.store.index import load_keys
+    from moatgate.minisign import generate_keypair
+    from moatgate.store.index import load_keys
     pub, sec = generate_keypair("t")
     assert sec.startswith("untrusted comment: minisign secret key")
     k = load_public_key(pub)
@@ -147,7 +147,7 @@ def test_real_keypair_format_and_shipped_key():
 
 
 def test_encrypted_secret_key_roundtrip():
-    from drawbridge.minisign import (MinisignError, encrypt_secret, generate_keypair, is_encrypted,
+    from moatgate.minisign import (MinisignError, encrypt_secret, generate_keypair, is_encrypted,
                                      public_key_of)
     pub, sec = generate_keypair("t")
     enc = encrypt_secret(sec, "correct horse", opslimit=524288, memlimit=16777216)  # fast params for the test

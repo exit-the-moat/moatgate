@@ -1,12 +1,15 @@
-# Drawbridge status (14 Nov 2026, phase 1b: core in fake mode)
+# Moatgate status (14 Nov 2026, phase 1b: core in fake mode)
+
+Renamed from Drawbridge on 14 Nov (DECISIONS D-30). The local folders and GitHub repo names still say `drawbridge*`
+until the repos are renamed; the content already says Moatgate.
 
 ## What works (fake mode, no cards)
 
 - **Core**: FastAPI + Pydantic + SQLite, config from env, redacting logger, a `Principal` on every request, single
   admin (password printed once at first start, session cookie + CSRF header for the UI), hashed scoped API keys with
   per-key rate limits, model allow-lists and `claude-*` alias opt-in.
-- **Plugins**: `drawbridge.yaml` manifest validator, discovery from `/data/plugins` (installed) and local dev folders,
-  the `drawbridge_runner` helper library, generic fake runners (chat, tts, stt, image) plus each plugin repo's own
+- **Plugins**: `moatgate.yaml` manifest validator, discovery from `/data/plugins` (installed) and local dev folders,
+  the `moatgate_runner` helper library, generic fake runners (chat, tts, stt, image) plus each plugin repo's own
   fake runner.
 - **Card plans and switching**: fake 1/2/4-card inventory with a link graph and admin override, plan validation (hard
   errors, soft warnings, "unmeasured" list), presets, the switch state machine (diff, drain, clean/unclean stop,
@@ -35,17 +38,17 @@
 ## How to run
 
 ```sh
-cd G:\ideaProjects\drawbridge
+cd G:\ideaProjects\moatgate
 .venv\Scripts\python -m pytest -q                         # all tests (~70 s)
-cd web && npm run build && cd ..                          # UI into src/drawbridge/static (git-ignored)
+cd web && npm run build && cd ..                          # UI into src/moatgate/static (git-ignored)
 bash scripts/dev-fake.sh                                  # http://127.0.0.1:8090, password dev-admin-pw
 ```
 
-`dev-fake.sh` uses the three sibling plugin repos as local plugins and the sibling `drawbridge-index` repo (signed
+`dev-fake.sh` uses the three sibling plugin repos as local plugins and the sibling `moatgate-index` repo (signed
 with the real index key, verified with the built-in public key) as the index. In the UI: Models & downloads -> accept + download (fake, a few seconds) -> Card plan ->
 tap a workload, tap a card -> Apply plan -> watch the switch -> Playground.
 
-Plugin repos: `pytest -q tests/fake` in each, with Drawbridge installed (e.g. `G:\ideaProjects\drawbridge\.venv`).
+Plugin repos: `pytest -q tests/fake` in each, with Moatgate installed (e.g. `G:\ideaProjects\moatgate\.venv`).
 Index repo: `.venv\Scripts\python tools/index_tools.py validate|build|verify`, `pytest -q tests`.
 
 ## Environment notes
@@ -76,10 +79,10 @@ accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallba
 
 ## Index key (14 Nov)
 
-Real minisign key pair generated with Drawbridge's own code (key id B36BBD3104EF4DD4). Public key in
-`src/drawbridge/keys/drawbridge-index.pub` (trusted by every release) and in the index repo; the index repo's
+Real minisign key pair generated with Moatgate's own code (key id B36BBD3104EF4DD4). Public key in
+`src/moatgate/keys/moatgate-index.pub` (trusted by every release) and in the index repo; the index repo's
 `index.json` is signed with it. The secret key is **unencrypted** and outside every repo, with the maintainer
-(encrypt it with `drawbridge-index/tools/encrypt_secret_key.py` or `minisign -C`). Tests keep using the TEST key.
+(encrypt it with `moatgate-index/tools/encrypt_secret_key.py` or `minisign -C`). Tests keep using the TEST key.
 
 Open WebUI compatibility is out of scope for now (maintainer's decision); the plain OpenAI API stays.
 
@@ -88,4 +91,4 @@ Open WebUI compatibility is out of scope for now (maintainer's decision); the pl
 - The ghcr image and making repos public: each needs the maintainer's yes.
 - Pinned HF revisions for the three plugins' models (manifests say `main` with a TODO).
 - Drama 3 model repo and licence text for `MODEL_LICENCE.md`: taken from the plan; to re-check against the model card.
-- Trademark check for "Drawbridge" before the first public push (plan).
+- Trademark check for "Moatgate" before the first public push (plan).

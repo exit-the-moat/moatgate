@@ -1,0 +1,9 @@
+[Unit]
+Description=Watch for Moatgate update requests
+
+[Path]
+PathExists=@DATA@/control/update-request
+Unit=moatgate-helper.service
+
+[Install]
+WantedBy=multi-user.target

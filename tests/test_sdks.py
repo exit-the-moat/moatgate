@@ -1,4 +1,4 @@
-"""The official `openai` and `anthropic` Python SDKs against a real fake-mode Drawbridge (uvicorn over HTTP)."""
+"""The official `openai` and `anthropic` Python SDKs against a real fake-mode Moatgate (uvicorn over HTTP)."""
 
 import threading
 import time
@@ -15,8 +15,8 @@ from helpers import CHAT1, STT
 
 @pytest.fixture(scope="module")
 def server(tmp_path_factory):
-    from drawbridge.app import create_app
-    from drawbridge.control.supervisor import free_port
+    from moatgate.app import create_app
+    from moatgate.control.supervisor import free_port
 
     s = make_settings(tmp_path_factory.mktemp("sdk"))
     port = free_port()
@@ -32,7 +32,7 @@ def server(tmp_path_factory):
     with httpx.Client(base_url=base, timeout=30) as c:
         c.post("/api/auth/login", json={"password": ADMIN_PW})
         key = c.post("/api/keys", json={"name": "sdk", "scopes": {"admin": True}},
-                     headers={"x-drawbridge-csrf": "1"}).json()["key"]
+                     headers={"x-moatgate-csrf": "1"}).json()["key"]
         h = {"Authorization": f"Bearer {key}"}
         for w in c.get("/api/models", headers=h).json()["weights"]:
             c.post("/api/downloads", json={"repo": w["repo"], "revision": w["revision"], "accept_licence": True},
@@ -113,4 +113,4 @@ def test_anthropic_sdk(server):
         with pytest.raises(anthropic.NotFoundError):
             client.messages.create(model="claude-nope", max_tokens=5, messages=[{"role": "user", "content": "x"}])
         with pytest.raises(anthropic.AuthenticationError):
-            anthropic.Anthropic(base_url=b, api_key="sk-dbr-00000000-bad", max_retries=0).models.list()
+            anthropic.Anthropic(base_url=b, api_key="sk-mg-00000000-bad", max_retries=0).models.list()

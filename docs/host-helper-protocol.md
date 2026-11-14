@@ -1,6 +1,6 @@
 # Host helper protocol (updates and rollback)
 
-Drawbridge never gets the container engine's socket (that would be root on the host). To update itself it asks a small
+Moatgate never gets the container engine's socket (that would be root on the host). To update itself it asks a small
 helper on the host through files in the data volume (plan sections 7b and 7c). One helper, two backends (podman
 Quadlet, Docker Compose), one result format.
 
@@ -9,7 +9,7 @@ Quadlet, Docker Compose), one result format.
 | File | Written by | Content |
 |---|---|---|
 | `helper.json` | helper, at start and after each run | `{"engine": "podman"\|"docker"\|"fake", "version": "1", "heartbeat": <unix s>}` |
-| `update-request` | Drawbridge (atomic rename) | `{"id", "action": "update"\|"rollback", "version", "digest": "sha256:…", "backup": "/data/backups/<time>", "requested", "reapply_plan"}` |
+| `update-request` | Moatgate (atomic rename) | `{"id", "action": "update"\|"rollback", "version", "digest": "sha256:…", "backup": "/data/backups/<time>", "requested", "reapply_plan"}` |
 | `update-result` | helper (atomic rename) | `{"id", "status", "version", "detail", "log_tail": [...], "finished"}` |
 
 `status`: `switching` (interim, written before the restart), `updated`, `rolled_back`, `failed` (nothing changed),
@@ -17,10 +17,10 @@ Quadlet, Docker Compose), one result format.
 
 ## What each side does
 
-Drawbridge, before writing the request: drains and stops every runner cleanly (no card reset left over), then takes a
+Moatgate, before writing the request: drains and stops every runner cleanly (no card reset left over), then takes a
 backup (SQLite online backup + `backup.json` with the plugin versions and the current plan).
 
-The helper (`deploy/helper/drawbridge-helper.sh`, run by `drawbridge-helper.path` when the request appears):
+The helper (`deploy/helper/moatgate-helper.sh`, run by `moatgate-helper.path` when the request appears):
 
 1. verifies that `version` + `digest` are in the releases list of the **minisign-signed** index (`minisign -V` with the
    key installed by `install.sh`);
@@ -39,4 +39,4 @@ The UI shows the exact commands (sed on the unit/.env, then restart). Updates st
 ## Testing
 
 `--engine fake` runs the whole protocol without touching an engine (`tests/test_helper_script.py`). In fake mode
-Drawbridge also runs an in-process fake helper unless `DRAWBRIDGE_FAKE_HELPER=0`.
+Moatgate also runs an in-process fake helper unless `MOATGATE_FAKE_HELPER=0`.

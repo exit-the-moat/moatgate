@@ -1,0 +1,33 @@
+schema: 1
+id: fake-chat
+version: 1.0.0
+display_name: "Fake chat (test fixture)"
+summary: "Test fixture: a chat model with no card"
+modality: chat
+api: [POST /v1/chat/completions, POST /v1/messages]
+model_names: [fakechat]
+tool_parser: qwen3
+runtime:
+  tt_metal: none
+  entry: [python, -m, moatgate_runner.fakes, --modality, chat]
+  close_marker: "MOATGATE_CLOSED"
+topologies:
+  - name: 2card
+    cards: 2
+    links: required
+    max_concurrency: 2
+    queue_depth: 2
+    context: 65536
+    reset_after_stop: unclean
+  - name: 1card
+    cards: 1
+    max_concurrency: 1
+    queue_depth: 1
+    context: 40960
+    load_min: {cold: 17, warm: 4}
+    load_min_source: "fixture"
+models:
+  - {repo: test-org/fake-chat-weights, revision: abc123, size_gb: 1, licence: Apache-2.0}
+licence: {spdx: Apache-2.0, summary: "test fixture"}
+sampling: {temperature: [0, 0]}
+fake: true

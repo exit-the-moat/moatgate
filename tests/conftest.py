@@ -13,7 +13,7 @@ ADMIN_PW = "test-admin-pw"
 
 
 def make_settings(tmp_path: Path, **kw):
-    from drawbridge.config import load_settings
+    from moatgate.config import load_settings
 
     s = load_settings(
         data_dir=tmp_path / "data", fake=True, admin_password=ADMIN_PW,
@@ -34,7 +34,7 @@ def settings(tmp_path):
 
 @pytest.fixture
 def client(settings):
-    from drawbridge.app import create_app
+    from moatgate.app import create_app
 
     app = create_app(settings)
     with TestClient(app) as c:
@@ -46,7 +46,7 @@ def admin_key(client):
     r = client.post("/api/auth/login", json={"password": ADMIN_PW})
     assert r.status_code == 200
     r = client.post("/api/keys", json={"name": "test admin", "scopes": {"admin": True}},
-                    headers={"x-drawbridge-csrf": "1"})
+                    headers={"x-moatgate-csrf": "1"})
     assert r.status_code == 201, r.text
     client.cookies.clear()
     return r.json()["key"]

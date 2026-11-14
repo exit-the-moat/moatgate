@@ -1,0 +1,157 @@
+"""``moatgate_runner``: the boilerplate every plugin adapter needs (plan section 3, "Adapter").
+
+A runner is a process that listens on the address the supervisor passes in ``MOATGATE_SOCKET`` and implements:
+
+| Endpoint            | Purpose                                                                      |
+|---------------------|------------------------------------------------------------------------------|
+| ``GET /health``     | process alive; ``{phase, progress, detail}`` while loading                    |
+| ``GET /ready``      | 200 only after warm-up finished (the health check of a switch, plan section 4)|
+| the API routes      | OpenAI-shaped, streaming where the route streams                              |
+| ``GET /metrics``    | optional                                                                      |
+| ``POST /shutdown``  | graceful stop request (same as SIGTERM; used where signals can't be sent)     |
+| SIGTERM             | finish/abort in-flight work, close the device, print the close marker, exit   |
+
+``MOATGATE_SOCKET`` is ``unix:/path/to.sock`` or ``tcp:127.0.0.1:PORT`` (DECISIONS.md D-06: TCP on loopback is the
+default because it works on every OS the fake mode runs on; the plan allows it, section 3 "27B DFlash2").
+
+Usage::
+
+    from moatgate_runner import Runner
+    r = Runner("my-plugin")
+
+    @r.app.post("/v1/chat/completions")
+    async def chat(body: dict): ...
+
+    def load(r):                     # runs in a thread; report phases, then return to mark ready
+        r.phase("loading", 0.5, "weights")
+        ...
+    r.on_close(lambda: device.close())
+    r.run(load)
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import threading
+import time
+import traceback
+from typing import Callable
+
+CONTRACT_VERSION = 1
+DEFAULT_CLOSE_MARKER = "MOATGATE_CLOSED"
+
+
+class Runner:
+    def __init__(self, name: str, close_marker: str = DEFAULT_CLOSE_MARKER):
+        from fastapi import FastAPI
+        from fastapi.responses import JSONResponse
+
+        self.name = name
+        self.close_marker = close_marker
+        self.state = {"phase": "starting", "progress": 0.0, "detail": "", "error": None}
+        self.ready = threading.Event()
+        self._close_hooks: list[Callable[[], None]] = []
+        self._server = None
+        self.app = FastAPI(title=f"moatgate runner {name}", docs_url=None, redoc_url=None)
+        self.metrics: dict[str, float] = {}
+
+        @self.app.get("/health")
+        async def health():
+            return {**self.state, "ready": self.ready.is_set(), "contract": CONTRACT_VERSION, "pid": os.getpid()}
+
+        @self.app.get("/ready")
+        async def ready():
+            if self.ready.is_set():
+                return {"ready": True}
+            return JSONResponse({"ready": False, **self.state}, status_code=503)
+
+        @self.app.get("/metrics")
+        async def metrics():
+            return self.metrics
+
+        @self.app.post("/shutdown")
+        async def shutdown():
+            self.log("shutdown requested")
+            if self._server is not None:
+                self._server.should_exit = True
+            return {"ok": True}
+
+    # ---- reporting ----
+    def log(self, msg: str) -> None:
+        print(f"[{self.name}] {msg}", flush=True)
+
+    def phase(self, phase: str, progress: float | None = None, detail: str = "") -> None:
+        self.state.update(phase=phase, detail=detail)
+        if progress is not None:
+            self.state["progress"] = max(0.0, min(1.0, float(progress)))
+        self.log(f"phase={phase} progress={self.state['progress']:.2f} {detail}".rstrip())
+
+    def set_ready(self) -> None:
+        self.state.update(phase="ready", progress=1.0, detail="")
+        self.ready.set()
+        self.log("READY")
+
+    def fail(self, message: str) -> None:
+        self.state.update(phase="failed", error=message, detail=message)
+        self.log(f"FAILED: {message}")
+
+    def on_close(self, fn: Callable[[], None]) -> None:
+        self._close_hooks.append(fn)
+
+    # ---- run ----
+    def run(self, load: Callable[["Runner"], None] | None = None, *, exit_on_load_failure: bool = True) -> None:
+        import uvicorn
+
+        addr = os.environ.get("MOATGATE_SOCKET", "tcp:127.0.0.1:0")
+        kw: dict = {"log_level": "warning", "access_log": False, "lifespan": "off"}
+        if addr.startswith("unix:"):
+            kw["uds"] = addr[5:]
+        else:
+            host, port = addr[4:].rsplit(":", 1) if addr.startswith("tcp:") else ("127.0.0.1", addr)
+            kw.update(host=host, port=int(port))
+        config = uvicorn.Config(self.app, **kw)
+        server = uvicorn.Server(config)
+        self._server = server
+
+        def _load():
+            try:
+                if load:
+                    load(self)
+                if self.state["phase"] != "failed":
+                    self.set_ready()
+            except SystemExit as e:
+                self.fail(f"load exited ({e.code})")
+                if exit_on_load_failure:
+                    server.should_exit = True
+            except Exception as e:  # noqa: BLE001
+                traceback.print_exc()
+                self.fail(f"{type(e).__name__}: {e}")
+                if exit_on_load_failure:
+                    server.should_exit = True
+
+        threading.Thread(target=_load, name="load", daemon=True).start()
+        self.log(f"listening on {addr}")
+        server.run()  # returns on SIGTERM/SIGINT (uvicorn's handlers) or /shutdown
+        self.close()
+
+    def close(self) -> None:
+        clean = True
+        for fn in self._close_hooks:
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                traceback.print_exc()
+                clean = False
+        if clean and os.environ.get("MOATGATE_FAKE_UNCLEAN_STOP") != "1":
+            print(self.close_marker, flush=True)
+        sys.stdout.flush()
+
+
+def env_cards() -> list[int]:
+    v = os.environ.get("MOATGATE_CARDS", "")
+    return [int(x) for x in v.split(",") if x.strip()]
+
+
+def fake_sleep(seconds: float) -> None:
+    time.sleep(seconds * float(os.environ.get("MOATGATE_FAKE_SPEED", "1.0")))

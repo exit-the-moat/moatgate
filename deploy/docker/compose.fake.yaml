@@ -1,20 +1,20 @@
 # Fake mode on Docker (no cards, no devices): what CI runs. `docker compose -f compose.fake.yaml up -d --wait`
-name: drawbridge-fake
+name: moatgate-fake
 services:
-  drawbridge:
-    image: ${DRAWBRIDGE_IMAGE:-drawbridge:fake}
+  moatgate:
+    image: ${MOATGATE_IMAGE:-moatgate:fake}
     build:
       context: ../..
       target: fake
     init: true
     stop_grace_period: 30s
     volumes:
-      - drawbridge-data:/data
+      - moatgate-data:/data
     environment:
-      DRAWBRIDGE_FAKE: "1"
-      DRAWBRIDGE_ADMIN_PASSWORD: ${DRAWBRIDGE_ADMIN_PASSWORD:-ci-admin-password}
+      MOATGATE_FAKE: "1"
+      MOATGATE_ADMIN_PASSWORD: ${MOATGATE_ADMIN_PASSWORD:-ci-admin-password}
     ports:
-      - "127.0.0.1:${DRAWBRIDGE_PORT:-8090}:8090"
+      - "127.0.0.1:${MOATGATE_PORT:-8090}:8090"
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 5s
@@ -22,4 +22,4 @@ services:
       retries: 12
       start_period: 20s
 volumes:
-  drawbridge-data:
+  moatgate-data:
