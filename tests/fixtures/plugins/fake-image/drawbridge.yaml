@@ -1,0 +1,13 @@
+schema: 1
+id: fake-image
+version: 1.0.0
+display_name: "Fake image (test fixture)"
+modality: image
+api: [POST /v1/images/generations]
+model_names: [fakeimage]
+runtime: {entry: [python, -m, drawbridge_runner.fakes, --modality, image]}
+topologies:
+  - {name: card, cards: 1}
+  - {name: split, cards: 2, links: required}
+licence: {spdx: Apache-2.0}
+fake: true
