@@ -42,7 +42,7 @@ DRAWBRIDGE_FAKE=1 DRAWBRIDGE_DATA=.data DRAWBRIDGE_ADMIN_PASSWORD=dev-admin-pw .
 # open http://127.0.0.1:8090 and sign in with dev-admin-pw
 ```
 
-`scripts/dev-fake.sh` does the same with the sibling plugin repos as local plugins and the index example. Without
+`scripts/dev-fake.sh` does the same with the sibling plugin repos as local plugins and the signed index of the sibling `drawbridge-index` repo. Without
 `DRAWBRIDGE_ADMIN_PASSWORD`, a password and an admin API key are generated at first start and printed once in the log.
 
 Point any OpenAI or Anthropic client at it:

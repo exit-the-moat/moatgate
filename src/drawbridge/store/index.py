@@ -61,7 +61,7 @@ def load_keys(paths: list[Path]) -> list[PublicKey]:
             keys.append(load_public_key(Path(p).read_text(encoding="utf-8")))
         except (OSError, MinisignError) as e:
             log.warning("index key %s not usable: %s", p, e)
-    # Built-in keys shipped with this release (drawbridge/keys/*.pub). None yet: the real key is the maintainer's.
+    # Built-in keys shipped with this release (drawbridge/keys/*.pub): the official index key B36BBD3104EF4DD4.
     builtin = Path(__file__).resolve().parent.parent / "keys"
     for p in sorted(builtin.glob("*.pub")) if builtin.is_dir() else []:
         keys.append(load_public_key(p.read_text(encoding="utf-8")))

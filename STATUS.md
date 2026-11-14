@@ -41,8 +41,8 @@ cd web && npm run build && cd ..                          # UI into src/drawbrid
 bash scripts/dev-fake.sh                                  # http://127.0.0.1:8090, password dev-admin-pw
 ```
 
-`dev-fake.sh` uses the three sibling plugin repos as local plugins and `drawbridge-index/examples/local` (signed with
-the TEST key) as the index. In the UI: Models & downloads -> accept + download (fake, a few seconds) -> Card plan ->
+`dev-fake.sh` uses the three sibling plugin repos as local plugins and the sibling `drawbridge-index` repo (signed
+with the real index key, verified with the built-in public key) as the index. In the UI: Models & downloads -> accept + download (fake, a few seconds) -> Card plan ->
 tap a workload, tap a card -> Apply plan -> watch the switch -> Playground.
 
 Plugin repos: `pytest -q tests/fake` in each, with Drawbridge installed (e.g. `G:\ideaProjects\drawbridge\.venv`).
@@ -74,11 +74,18 @@ Port 8090 is free; `/dev/tenstorrent/0` and `/1` are `crw-rw-rw- root:root` (ude
 no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2 is installed; whether its Quadlet
 accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallback `PodmanArgs=--stop-timeout 150`).
 
+## Index key (14 Nov)
+
+Real minisign key pair generated with Drawbridge's own code (key id B36BBD3104EF4DD4). Public key in
+`src/drawbridge/keys/drawbridge-index.pub` (trusted by every release) and in the index repo; the index repo's
+`index.json` is signed with it. The secret key is **unencrypted** and outside every repo, with the maintainer
+(encrypt it with `minisign -C`). Tests keep using the TEST key.
+
+Open WebUI compatibility is out of scope for now (maintainer's decision); the plain OpenAI API stays.
+
 ## Open questions
 
-- The real index minisign key (maintainer, offline) and the GitHub repos/ghcr image: each needs the maintainer's yes.
+- The ghcr image and making repos public: each needs the maintainer's yes.
 - Pinned HF revisions for the three plugins' models (manifests say `main` with a TODO).
 - Drama 3 model repo and licence text for `MODEL_LICENCE.md`: taken from the plan; to re-check against the model card.
-- Whether Open WebUI tolerates the `drawbridge` extension object in `/v1/models` (it can be switched off per key with
-  scope `model_extensions: false`).
 - Trademark check for "Drawbridge" before the first public push (plan).

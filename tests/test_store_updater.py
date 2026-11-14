@@ -133,3 +133,14 @@ def test_voices_need_consent(client, admin):
                     data={"transcript": "hello", "name": "Test Voice", "consent": "true"}, headers=admin)
     assert r.status_code == 201
     assert len(client.get("/api/voices", headers=admin).json()["data"]) == 1
+
+
+def test_real_keypair_format_and_shipped_key():
+    from drawbridge.minisign import generate_keypair
+    from drawbridge.store.index import load_keys
+    pub, sec = generate_keypair("t")
+    assert sec.startswith("untrusted comment: minisign secret key")
+    k = load_public_key(pub)
+    assert verify(b"data", sign(b"data", sec, "tc"), [k]) == "tc"
+    shipped = [x.key_id_hex for x in load_keys([])]
+    assert "B36BBD3104EF4DD4" in shipped

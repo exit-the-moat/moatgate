@@ -57,7 +57,7 @@ a.messages.create(model="${chatModel}", max_tokens=256,
       <header className="page-head">
         <div>
           <h1>API, keys &amp; access</h1>
-          <p className="sub">OpenAI- and Messages-API-compatible endpoints for every running workload. Point Open WebUI, an OpenAI or Anthropic SDK, or your own code at it. Drawbridge is not Claude: answers come from the local models.</p>
+          <p className="sub">OpenAI- and Messages-API-compatible endpoints for every running workload. Point an OpenAI or Anthropic SDK, or your own code, at it. Drawbridge is not Claude: answers come from the local models.</p>
         </div>
       </header>
 
@@ -80,7 +80,7 @@ a.messages.create(model="${chatModel}", max_tokens=256,
           </label>
           <pre className="code">{py}</pre>
           <div className="note info">
-            Open WebUI: Admin settings → Connections → OpenAI API, base URL {origin}/v1 and a key. Audio (speech to text / text to speech) and Images take the same URL. Clients that strip headers can use {origin}/openai/v1 and {origin}/anthropic.
+            Any OpenAI-compatible client: base URL {origin}/v1 and a key; chat, audio and images use the same URL. Clients that strip headers can use {origin}/openai/v1 and {origin}/anthropic.
           </div>
         </section>
 
@@ -194,7 +194,7 @@ function NewKey({ state, onClose, onCreated, created }: { state: StateInfo; onCl
           </>
         ) : (
           <>
-            <label className="field">Name<input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Open WebUI" /></label>
+            <label className="field">Name<input type="text" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. my laptop" /></label>
             <label className="check"><input type="checkbox" checked={admin} onChange={(e) => setAdmin(e.target.checked)} /><span>Admin (management API: plans, downloads, keys)</span></label>
             <label className="field">Models (comma-separated, * wildcards; empty = all)<input type="text" value={models} onChange={(e) => setModels(e.target.value)} placeholder="qwen38, whisper-*" /></label>
             <div className="row">
