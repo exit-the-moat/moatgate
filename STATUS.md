@@ -77,6 +77,12 @@ Port 8090 is free; `/dev/tenstorrent/0` and `/1` are `crw-rw-rw- root:root` (ude
 no `group_add` and no root runners; `/dev/hugepages-1G` exists (`drwxrwxrwx`); podman 5.8.2 is installed; whether its Quadlet
 accepts `StopTimeout=150` is **not tested yet** (to verify on the server; fallback `PodmanArgs=--stop-timeout 150`).
 
+## moatgate.app (15 Nov)
+
+Index/updater URLs default to `https://index.moatgate.app` with GitHub raw as fallback (signature checks unchanged,
+rollback protection added); UI links default to moatgate.app names. Proposed subdomains/redirects for the maintainer:
+`docs/moatgate-app-links.md`. No DNS changed; nothing public.
+
 ## Phase 0 desk checks (14 Nov, reading only) -> docs/phase0.md
 
 - tt-metal **v0.82.0 is not final** (no tag; rc2 from 5 Nov), so the rule picks **v0.81.1** (released 23 Oct). Its

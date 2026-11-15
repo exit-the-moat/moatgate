@@ -71,8 +71,9 @@ fi
 
 # ---- the update helper
 put /usr/local/libexec/moatgate-helper.sh 0755 < "$HERE/helper/moatgate-helper.sh"
-[ -z "$PUBKEY" ] || put /etc/moatgate/index.pub 0644 < "$PUBKEY"
-sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" -e "s|@COMPOSE_DIR@|$COMPOSE_DIR|g" -e "s|@INDEX_URL@|$INDEX_URL|g" \
+PUBKEY="${PUBKEY:-$HERE/../src/moatgate/keys/moatgate-index.pub}"   # the shipped index key by default
+put /etc/moatgate/index.pub 0644 < "$PUBKEY"
+sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" -e "s|@COMPOSE_DIR@|$COMPOSE_DIR|g" -e "s|@INDEX_ARG@|${INDEX_URL:+--index-url $INDEX_URL}|g" \
     -e "s|@PORT@|$PORT|g" "$HERE/helper/moatgate-helper.service" | put /etc/systemd/system/moatgate-helper.service 0644
 sed -e "s|@DATA@|$DATA|g" "$HERE/helper/moatgate-helper.path" | put /etc/systemd/system/moatgate-helper.path 0644
 

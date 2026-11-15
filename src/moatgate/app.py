@@ -57,7 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def health():
         core = app.state.core
         return {"status": "ok", "version": core.updater.version, "fake": settings.fake, "plugin_api": core.plugin_api,
-                "switching": core.controller.busy if core.controller else False}
+                "switching": core.controller.busy if core.controller else False, "links": settings.links}
 
     from .api import session
     app.include_router(session.router)

@@ -41,7 +41,7 @@ class PluginStore:
         self.reg = registry
         self.sup = supervisor
         self.core = core
-        sources = [IndexSource("official", settings.index_url, load_keys(settings.index_pubkeys), True)]
+        sources = [IndexSource("official", ",".join(settings.index_urls), load_keys(settings.index_pubkeys), True)]
         for i, x in enumerate(json.loads(db.get_meta("extra_indexes") or "[]")):
             from ..minisign import load_public_key
             try:

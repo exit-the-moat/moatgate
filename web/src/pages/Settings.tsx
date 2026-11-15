@@ -6,6 +6,7 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
   const [pw, setPw] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const voices = usePoll<{ data: { id: string; name: string; bytes: number }[] }>("/api/voices", 0);
+  const health = usePoll<{ version: string; links?: Record<string, string> }>("/api/health", 0);
   const [vName, setVName] = useState("");
   const [vText, setVText] = useState("");
   const [vFile, setVFile] = useState<File | null>(null);
@@ -54,6 +55,16 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
           <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setMsg(e.message))}>Change password</button>
         </section>
       </div>
+
+      <section className="panel" aria-label="About">
+        <h2>About</h2>
+        <p className="small muted">Moatgate {health.data?.version ?? ""}. Updates and plugins are only accepted when their signatures and hashes check out; these links are pointers.</p>
+        <div className="row small">
+          {Object.entries(health.data?.links ?? {}).map(([k, v]) => (
+            <a key={k} href={v} target="_blank" rel="noreferrer">{k}: {v.replace(/^https:\/\//, "")}</a>
+          ))}
+        </div>
+      </section>
 
       <section className="panel" aria-label="Voices">
         <h2>Voice references (text to speech)</h2>

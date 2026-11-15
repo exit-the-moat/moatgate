@@ -175,3 +175,38 @@ def test_encrypted_key_real_minisign_defaults():
     assert public_key_of(enc, "a real passphrase").key_id == k.key_id
     assert verify(b"d", sign(b"d", enc, "tc", password="a real passphrase"), [k]) == "tc"
     assert time.time() - t0 < 120
+
+
+def test_index_mirrors_fallback_and_rollback(tmp_path):
+    import json as _json
+    from moatgate.store.index import IndexClient, IndexSource
+    key = (FIXTURES.parent / "keys" / "test-index.key").read_text()
+    pub = load_public_key((FIXTURES / "index" / "test-index.pub").read_text())
+
+    def make(d, date, plugins):
+        d.mkdir()
+        raw = _json.dumps({"schema": 1, "plugins": plugins, "boards": {}, "releases": []}).encode()
+        (d / "index.json").write_bytes(raw)
+        (d / "index.json.minisig").write_text(sign(raw, key, f"moatgate-index {date} file:index.json"))
+
+    new, old, evil = tmp_path / "new", tmp_path / "old", tmp_path / "evil"
+    make(new, "2026-11-15", [{"id": "a"}])
+    make(old, "2026-11-01", [{"id": "old"}])
+    make(evil, "2026-11-20", [{"id": "evil"}])
+    (evil / "index.json").write_bytes(b'{"schema": 1, "plugins": [{"id": "tampered"}]}')  # signature no longer fits
+    missing = tmp_path / "nothing-here"
+    c = IndexClient(tmp_path / "cache", [IndexSource("official", f"{missing},{evil},{new}", [pub])])
+    st = c.refresh()["official"]
+    assert st.error is None and st.source == str(new) and [e["id"] for e in c.entries()] == ["a"]
+    # an older signed index (e.g. a stale mirror) is refused; the cached newer one stays in use
+    c.sources[0].url = str(old)
+    st = c.refresh()["official"]
+    assert "rollback" in st.error and [e["id"] for e in c.entries()] == ["a"]
+
+
+def test_default_index_urls_and_links(tmp_path):
+    from moatgate.config import DEFAULT_INDEX_URLS, load_settings
+    s = load_settings(data_dir=tmp_path, index_url="")
+    assert s.index_urls == list(DEFAULT_INDEX_URLS) and s.index_urls[0] == "https://index.moatgate.app"
+    assert load_settings(data_dir=tmp_path, index_url="a, b").index_urls == ["a", "b"]
+    assert s.links["home"] == "https://moatgate.app"

@@ -54,6 +54,11 @@ def _read(url: str, name: str) -> bytes:
     return (base / name).read_bytes()
 
 
+def _signed_date(tc: str | None) -> str | None:
+    m = re.search(r"\d{4}-\d{2}-\d{2}", tc or "")
+    return m.group(0) if m else None
+
+
 def load_keys(paths: list[Path]) -> list[PublicKey]:
     keys = []
     for p in paths:
@@ -81,27 +86,43 @@ class IndexClient:
                 st.data, st.verified_at, st.trusted_comment = cached["data"], cached["verified_at"], cached.get("tc")
 
     def refresh(self) -> dict[str, IndexState]:
+        """Try each URL of a source in order; the first index that downloads and verifies wins. A mirror can't change
+        what is accepted (the signature decides), and an index signed earlier than the cached one is refused
+        (rollback protection via the date in the trusted comment)."""
         for s in self.sources:
             st = self.states[s.name]
             st.checked = time.time()
-            if not s.url:
+            urls = [u.strip() for u in s.url.split(",") if u.strip()]
+            if not urls:
                 st.error = "no index URL configured"
                 continue
-            try:
-                raw = _read(s.url, "index.json")
-                sig = _read(s.url, "index.json.minisig").decode()
-                if not s.keys:
-                    raise MinisignError("no public key configured for this index")
-                st.trusted_comment = verify(raw, sig, s.keys)
-                data = json.loads(raw)
-                if data.get("schema") != 1:
-                    raise ValueError(f"unsupported index schema {data.get('schema')}")
-                st.data, st.verified_at, st.error = data, time.time(), None
+            if not s.keys:
+                st.error = "MinisignError: no public key configured for this index"
+                continue
+            errors = []
+            for url in urls:
+                try:
+                    raw = _read(url, "index.json")
+                    sig = _read(url, "index.json.minisig").decode()
+                    tc = verify(raw, sig, s.keys)
+                    data = json.loads(raw)
+                    if data.get("schema") != 1:
+                        raise ValueError(f"unsupported index schema {data.get('schema')}")
+                    if _signed_date(tc) and _signed_date(st.trusted_comment) and \
+                            _signed_date(tc) < _signed_date(st.trusted_comment):
+                        raise ValueError(f"index signed {_signed_date(tc)} is older than the cached one "
+                                         f"({_signed_date(st.trusted_comment)}): refused (rollback)")
+                except (OSError, httpx.HTTPError, MinisignError, ValueError) as e:
+                    errors.append(f"{url}: {type(e).__name__}: {e}")
+                    continue
+                st.data, st.verified_at, st.error, st.trusted_comment = data, time.time(), None, tc
+                st.source = url
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 (self.cache_dir / f"{s.name}.json").write_text(json.dumps(
-                    {"data": data, "verified_at": st.verified_at, "tc": st.trusted_comment}), encoding="utf-8")
-            except (OSError, httpx.HTTPError, MinisignError, ValueError) as e:
-                st.error = f"{type(e).__name__}: {e}"
+                    {"data": data, "verified_at": st.verified_at, "tc": tc, "source": url}), encoding="utf-8")
+                break
+            else:
+                st.error = " | ".join(errors)
                 log.warning("index %s refused: %s", s.name, st.error)
         return self.states
 

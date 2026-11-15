@@ -4,4 +4,4 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/libexec/moatgate-helper.sh --engine @ENGINE@ --data @DATA@ --compose-dir @COMPOSE_DIR@ --index-url @INDEX_URL@ --port @PORT@ --once
+ExecStart=/usr/local/libexec/moatgate-helper.sh --engine @ENGINE@ --data @DATA@ --compose-dir @COMPOSE_DIR@ @INDEX_ARG@ --port @PORT@ --once

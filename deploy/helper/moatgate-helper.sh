@@ -11,7 +11,7 @@
 #
 # Usage:  moatgate-helper.sh --engine podman|docker|fake --data /path/to/data [--once]
 #         [--compose-dir /opt/moatgate] [--unit moatgate] [--pubkey /etc/moatgate/index.pub]
-#         [--index-url https://.../]   (where index.json + index.json.minisig live)
+#         [--index-url URL[,URL...]]   (index.json + .minisig; default index.moatgate.app, then GitHub raw)
 # Run by the systemd path unit (moatgate-helper.path) whenever update-request appears.
 # `--engine fake` changes nothing on the host; it exists to test the request/result protocol.
 set -euo pipefail
@@ -59,12 +59,19 @@ PYEOF
 heartbeat() { "$PY" -c 'import json,sys,time,os; p=sys.argv[1]; json.dump({"engine":sys.argv[2],"version":sys.argv[3],"heartbeat":time.time()},open(p+".tmp","w")); os.replace(p+".tmp",p)' "$CTL/helper.json" "$ENGINE" "$HELPER_VERSION"; }
 
 verify_digest() {  # verify_digest <version> <digest>: digest must be listed for that version in the signed index
-  local version="$1" digest="$2" tmp; tmp="$(mktemp -d)"
+  # INDEX_URL: comma-separated mirrors, tried in order (default: index.moatgate.app, then GitHub raw). The domain is only
+  # a pointer: the first index whose minisign signature verifies with $PUBKEY is used.
+  local version="$1" digest="$2" tmp url ok=0; tmp="$(mktemp -d)"
   if [ "$ENGINE" = fake ] && [ -z "$INDEX_URL" ]; then return 0; fi
   command -v minisign >/dev/null || { echo "minisign not installed on the host"; return 1; }
-  curl -fsSL "$INDEX_URL/index.json" -o "$tmp/index.json" && curl -fsSL "$INDEX_URL/index.json.minisig" -o "$tmp/index.json.minisig" \
-    || { echo "could not download the index"; return 1; }
-  minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig" || { echo "index signature does not verify"; return 1; }
+  local urls="${INDEX_URL:-https://index.moatgate.app,https://raw.githubusercontent.com/exit-the-moat/moatgate-index/main}"
+  for url in ${urls//,/ }; do
+    url="${url%/}"
+    curl -fsSL "$url/index.json" -o "$tmp/index.json" && curl -fsSL "$url/index.json.minisig" -o "$tmp/index.json.minisig" \
+      && minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig" && { ok=1; break; }
+    echo "index mirror $url not usable (download or signature failed); trying the next" >&2
+  done
+  [ "$ok" = 1 ] || { echo "no index mirror delivered a verified index"; return 1; }
   "$PY" - "$tmp/index.json" "$version" "$digest" <<'PYEOF' || { echo "version/digest not in the signed release list"; return 1; }
 import json, sys
 idx, v, d = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
