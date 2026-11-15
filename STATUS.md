@@ -1,4 +1,9 @@
-# Moatgate status (14 Nov 2026, phase 1b: core in fake mode)
+# Moatgate status: PAUSED 15 Nov 2026
+
+**Paused 15 Nov 2026 (maintainer's decision): on the backburner, long term. Publishing only after a video.** All five
+repos are private and in sync (`exit-the-moat/moatgate`, `moatgate-index`, `moatgate-plugin-qwen38-27b`,
+`moatgate-plugin-drama3`, `moatgate-plugin-whisper`; key backup in `moatgate-keys`). Phase 1b (core in fake mode) is
+done; the Whisper plugin also runs for real on CPU. No card work was done.
 
 Renamed from Drawbridge on 14 Nov (DECISIONS D-30): GitHub repos, local folders and the signing key folder
 (`%USERPROFILE%\.moatgate\index-signing\`) all use the new name.
@@ -59,17 +64,41 @@ Index repo: `.venv\Scripts\python tools/index_tools.py validate|build|verify`, `
 - Incident: while stopping the dev server I ran an image-wide `taskkill /IM python.exe`, which may have killed other
   local Python processes around 19:06 (reported to the main session). Since then only PID-based kills.
 
-## Next
+## Resume list (in this order)
 
-1. Phase 1a hand-off: real adapters in the plugin repos (`adapter/server.py` TODOs): df_server wrapper for the 27B
-   (incl. passing `tools` to the chat template), the Drama 3 server wrapper, Whisper on real faster-whisper.
-2. Real inventory (tt-smi JSON, link graph, hwmon temperatures), real reset path check (`tt-smi -r` inside the
-   container, per-card scope), real downloads (huggingface_hub with progress + hash verification after sync).
-3. The `tt` image stage on the chosen tt-metal release; runner/builder uid separation; plugin builds (`runtime`,
-   `compile`) in the builder; running each plugin's `tests/fake` after install.
-4. Telemetry sampling (slow, paused during counted benchmarks), `/metrics`, history in SQLite.
-5. Stop-sequence cancellation in runners (today the gateway cuts the text; the runner may keep generating until the
-   connection closes); job API for long image batches; Messages `strict` validation against the tool schema.
+**Before anything: re-read this file and docs/phase0.md, re-check the tt-metal release (v0.82.0 final yet?), and run
+the test suites (core `pytest -q`, index `pytest -q tests`, each plugin `pytest -q tests/fake`).**
+
+### 1. Phase 0 on the box (needs the cards and the maintainer's go; resets are fine, standard reset + smoke + log)
+
+- Reset scope: is `tt-smi -r 1` alone safe while card 0 serves? Does `tt-smi -r` work from inside the container?
+- Clean close per workload on SIGTERM (27B DFlash2, Drama 3, Qwen-Image): close marker, next start without a reset.
+- Measure per workload/topology: card DRAM, host RAM, CPU threads, cold/warm load times; Whisper next to the card
+  workloads (RTF and tok/s, pinned vs unpinned). These fill the manifests' "unmeasured" fields.
+- Firmware 19.15.0 / tt-kmd 2.11.0 against the chosen tt-metal release (documented for 19.8.1 / >= 2.8.0).
+- Quadlet `StopTimeout=150` on podman 5.8.2 (untested; fallback `PodmanArgs=--stop-timeout 150`).
+- Drama 3 server-wrapper prototype (all buckets warmed, chunking, streaming) and the Qwen-Image persistent loop.
+
+### 2. Phase 1a: port the plugins to one tt-metal release (v0.81.1 unless v0.82.0 is final by then)
+
+- Card image: the `tt` stage `FROM ghcr.io/tenstorrent/tt-metal/tt-metalium-ubuntu-22.04-release-amd64:<tag>`
+  (Python 3.10; Moatgate supports it), plus faster-whisper with PyAV < 16, ffmpeg, tt-smi, licence notices under
+  `/licenses`.
+- vLLM decision: the DFlash2 server imports vLLM (`vllm_tt_plugin` mesh open, `qwen36_vllm.py`); keep vLLM in the
+  image or decouple df_server (docs/phase0.md section 2).
+- Per plugin, measured and gated steps, blockers reported (no time boxes): 27B DFlash2 (`adapter/server.py` around
+  df_server, pass `tools` to the chat template), Drama 3 (server wrapper; 1.x fallback runtime 70222e90), Qwen-Image
+  (22 tt_dit patches). Gates as in the plan (section 9, phase 1a), with Sebastian's ear / eye where the plan says so.
+- Caches rebuilt through Moatgate's download/convert path; old caches deleted only with the maintainer's yes.
+
+### 3. Then (phase 2 MVP and core work)
+
+- Real inventory (tt-smi JSON, link graph, hwmon temperatures), telemetry sampling and `/metrics`.
+- Runner/builder uid separation, plugin builds (`runtime`, `compile`) in the builder, running each plugin's
+  `tests/fake` after install.
+- Stop-sequence cancellation in runners, job API for long image batches, Messages `strict` validation.
+- moatgate.app: set up the names in docs/moatgate-app-links.md when the repos go public (the code already defaults to
+  `https://index.moatgate.app`, with GitHub raw as fallback).
 
 ## Server facts (checked read-only by the main session, 14 Nov)
 
@@ -111,7 +140,8 @@ Open WebUI compatibility is out of scope for now (maintainer's decision); the pl
 
 ## Open questions
 
-- The ghcr image and making repos public: each needs the maintainer's yes.
-- Pinned HF revisions for the three plugins' models (manifests say `main` with a TODO).
+- Publishing (repos public, ghcr image, moatgate.app redirects): only after a video, each with the maintainer's yes.
+- Pinned HF revisions for the 27B and Drama 3 models (manifests say `main` with a TODO; Whisper's are pinned).
 - Drama 3 model repo and licence text for `MODEL_LICENCE.md`: taken from the plan; to re-check against the model card.
-- Trademark check for "Moatgate" before the first public push (plan).
+- Licence screen texts: may change with the results of the separate licence + trademark check.
+- vLLM in the card image or not (phase 1a); 4-card cabling (plan section 11, item 8); Docker on a card host.

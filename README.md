@@ -10,7 +10,7 @@ From the YouTube channel [Exit the Moat](https://www.youtube.com/@ExitTheMoat). 
 Tenstorrent, OpenAI or Anthropic. It is API-compatible with the Messages API; it is not Claude, and answers always
 come from the local models.
 
-> **Status: early, fake mode only.** The control plane, gateway, store, updater and UI work end to end against fake
+> **Status: paused (15 Nov 2026), fake mode only.** The control plane, gateway, store, updater and UI work end to end against fake
 > runners (no cards). The real card adapters for the plugins are being ported (see [STATUS.md](STATUS.md)).
 
 ## What it does
