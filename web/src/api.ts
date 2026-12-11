@@ -258,6 +258,9 @@ export interface HostHealth {
   swap_used_gb: number;
   hugepages_total: number | null;
   hugepages_free: number | null;
+  hugepages_1g_total: number | null;
+  hugepages_1g_free: number | null;
+  hugetlb_gb: number | null;
   disk: { path: string; total_gb: number; used_gb: number; free_gb: number; pct_used: number };
   tenstorrent: { dev_present: boolean; device_nodes: string[]; cards_count: number; ttsmi_present: boolean };
   control_plane: { ready_instances: number; total_instances: number; active_jobs: number; telemetry_paused: boolean };

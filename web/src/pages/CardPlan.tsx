@@ -242,7 +242,8 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
           aria-label={`Card ${c.index}: empty${selected ? `, place ${pluginById[selected]?.display_name}` : ""}`}
           {...dropProps(`c${c.index}`, c.index)}
         >
-          {selected ? `Place ${pluginById[selected]?.display_name} here` : "Empty · drop a workload here"}
+          <span className="label">Card {c.index}{!c.enabled ? " (kept free)" : ""}</span>
+          <span>{selected ? `Place ${pluginById[selected]?.display_name} here` : "Empty · drop a workload here"}</span>
         </button>,
       );
       continue;

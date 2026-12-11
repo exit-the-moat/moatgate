@@ -169,7 +169,7 @@ def suggested_presets(reg: Registry, inv: Inventory, weights_ready=None, reserve
         if sig in seen_sigs:
             return
         plan = Plan(id=f"suggested-{len(out) + 1}", name=name, assignments=assignments)
-        v = validate_plan(plan, reg, inv, weights_ready)
+        v = validate_plan(plan, reg, inv, None)
         if not v.ok:
             return
         seen_sigs.add(sig)

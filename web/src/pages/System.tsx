@@ -94,7 +94,14 @@ export default function System({ state }: { state: StateInfo }) {
                 <div className="tile grow">
                   <strong>Memory</strong>
                   <span className="small">{h.ram_used_gb ?? "?"} / {h.ram_total_gb} GB RAM</span>
-                  <span className="tiny muted">Swap: {h.swap_used_gb} / {h.swap_total_gb} GB · Hugepages: {h.hugepages_free ?? "n/a"}/{h.hugepages_total ?? "n/a"}</span>
+                  <span className="tiny muted">
+                    Swap: {h.swap_used_gb} / {h.swap_total_gb} GB · Hugepages:{" "}
+                    {h.hugepages_1g_total != null && h.hugepages_1g_total > 0
+                      ? `${h.hugepages_1g_free ?? "?"}/${h.hugepages_1g_total} × 1G`
+                      : h.hugetlb_gb != null && h.hugetlb_gb > 0
+                        ? `${h.hugetlb_gb} GB`
+                        : `${h.hugepages_free ?? "n/a"}/${h.hugepages_total ?? "n/a"}`}
+                  </span>
                 </div>
                 <div className="tile grow">
                   <strong>Disk ({h.disk.path})</strong>

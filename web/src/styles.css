@@ -59,7 +59,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .split > .wide { flex: 999 1 560px; min-width: 0; }
 .split > .side { flex: 1 1 290px; min-width: 0; }
 
-.panel { background: var(--panel); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; }
+.panel { background: var(--panel); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 12px; min-width: 0; max-width: 100%; }
 .tile { background: var(--panel-2); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 4px; }
 .muted { color: var(--muted); }
 .small { font-size: 13px; }
@@ -78,7 +78,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .btn-danger { border-color: #7a3328; color: var(--red); }
 .btn-small { min-height: 34px; padding: 0 12px; font-size: 13px; }
 .chip { min-height: 40px; padding: 0 16px; border-radius: 20px; border: 1px solid var(--line-2); background: var(--bg);
-  color: var(--text-2); cursor: pointer; font-size: 14px; }
+  color: var(--text-2); cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; }
 .chip.on { border: 2px solid var(--teal); background: var(--teal-bg); color: var(--text); font-weight: 600; }
 .chip.dashed { border-style: dashed; background: transparent; color: var(--muted); }
 .badge { display: inline-block; font-size: 12px; padding: 3px 10px; border-radius: 12px; background: var(--line);
@@ -105,7 +105,7 @@ input[type=range] { width: 100%; accent-color: var(--teal); }
 .note.error { background: var(--red-bg); border-color: #7a3328; color: #ffd0c8; }
 .note.error::before { color: var(--red); }
 
-.table-wrap { overflow-x: auto; border-radius: 12px; border: 1px solid var(--line); }
+.table-wrap { overflow-x: auto; border-radius: 12px; border: 1px solid var(--line); max-width: 100%; }
 table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 600px; }
 th { background: var(--panel); color: var(--muted); text-align: left; padding: 12px 14px; font-weight: 500; }
 td { padding: 12px 14px; border-top: 1px solid var(--line); vertical-align: top; }
