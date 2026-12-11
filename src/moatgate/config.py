@@ -112,6 +112,10 @@ class Settings:
         return self.data_dir / "secrets"
 
     @property
+    def licences_dir(self) -> Path:
+        return self.data_dir / "licences"
+
+    @property
     def index_urls(self) -> list[str]:
         urls = [u.strip() for u in self.index_url.split(",") if u.strip()]
         return urls or list(DEFAULT_INDEX_URLS)
@@ -120,7 +124,8 @@ class Settings:
         for p in (
             self.models_dir, self.cache_dir, self.plugins_dir, self.runtimes_dir, self.index_dir,
             self.control_dir, self.backups_dir, self.outputs_dir / "images", self.outputs_dir / "audio",
-            self.outputs_dir / "video", self.voices_dir, self.db_path.parent, self.logs_dir, self.secrets_dir,
+            self.outputs_dir / "video", self.voices_dir, self.db_path.parent, self.logs_dir,
+            self.logs_dir / "builds", self.secrets_dir, self.licences_dir,
         ):
             p.mkdir(parents=True, exist_ok=True)
         try:

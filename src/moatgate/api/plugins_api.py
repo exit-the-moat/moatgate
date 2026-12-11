@@ -93,6 +93,22 @@ async def remove(pid: str, request: Request, caches: bool = False, weights: bool
     return core(request).store.remove(pid, caches, weights, p.name)
 
 
+@router.post("/plugins/{pid}/smoke")
+async def smoke_test(pid: str, request: Request, p: Principal = Depends(require_admin)):
+    return await core(request).store.run_smoke(pid, p.name)
+
+
+@router.get("/builds")
+async def list_builds(request: Request, plugin_id: str | None = None, limit: int = 40,
+                      p: Principal = Depends(require_admin)):
+    return {"data": core(request).builder.list_builds(plugin_id, limit)}
+
+
+@router.get("/builds/{bid}")
+async def get_build(bid: str, request: Request, p: Principal = Depends(require_admin)):
+    return core(request).builder.get_build(bid)
+
+
 # ---------------------------------------------------------------- updates
 @router.get("/updates")
 async def updates(request: Request, p: Principal = Depends(require_admin)):

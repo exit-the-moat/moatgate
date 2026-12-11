@@ -28,6 +28,7 @@ class JobManager:
     def __init__(self, core):
         self.core = core
         self._tasks: dict[str, asyncio.Task] = {}
+        self._targets: dict[str, Target] = {}
 
     def _row_to_dict(self, row) -> dict[str, Any]:
         req = json.loads(row["request_json"])
@@ -61,14 +62,35 @@ class JobManager:
             (job_id, kind, model, target.plugin.id, "queued", 0.0, "queued", json.dumps(body), principal, now, now),
         )
         self.core.db.event(f"job.{kind}.submit", {"id": job_id, "model": model}, principal)
-        task = asyncio.create_task(self._run(job_id, kind, body, target, base_url))
+        self._targets[job_id] = target
+        task = asyncio.create_task(self._run(job_id, kind, body, target, base_url, principal))
         self._tasks[job_id] = task
         return self.get(job_id, kind)  # type: ignore[return-value]
 
-    async def _run(self, job_id: str, kind: str, body: dict[str, Any], target: Target, base_url: str) -> None:
+    async def _poll_progress(self, job_id: str, inst_base_url: str) -> None:
+        while True:
+            await asyncio.sleep(0.15)
+            try:
+                r = await self.core.gateway.http.get(f"{inst_base_url}/jobs/{job_id}", timeout=2.0)
+                if r.status_code == 200:
+                    st = r.json()
+                    prog = max(0.05, min(0.95, float(st.get("progress", 0.1))))
+                    detail = str(st.get("detail") or f"step {st.get('step', '?')}/{st.get('total_steps', '?')}")
+                    self.core.db.execute(
+                        "UPDATE jobs SET progress=?, detail=?, updated=? WHERE id=? AND status='running'",
+                        (prog, detail, time.time(), job_id),
+                    )
+            except asyncio.CancelledError:
+                return
+            except Exception:  # noqa: BLE001
+                pass
+
+    async def _run(self, job_id: str, kind: str, body: dict[str, Any], target: Target, base_url: str,
+                   principal: str = "system") -> None:
         inst = target.instance
         route = RUNNER_ROUTE[kind]
         subdir = OUTPUT_SUBDIR[kind]
+        poll_task: asyncio.Task | None = None
         try:
             async with self.core.gateway.slot(inst):
                 now = time.time()
@@ -76,7 +98,18 @@ class JobManager:
                     "UPDATE jobs SET status='running', progress=0.1, detail='running on card(s)', updated=? WHERE id=?",
                     (now, job_id),
                 )
-                resp = await self.core.gateway.post_json(inst, route, body)
+                req_body = {**body, "_job_id": job_id}
+                poll_task = asyncio.create_task(self._poll_progress(job_id, inst.base_url))
+                try:
+                    resp = await self.core.gateway.http.post(
+                        inst.base_url + route, json=req_body, headers={"X-Moatgate-Job-Id": job_id},
+                    )
+                finally:
+                    poll_task.cancel()
+                    try:
+                        await poll_task
+                    except asyncio.CancelledError:
+                        pass
                 if resp.status_code >= 400:
                     err = self.core.gateway.runner_error(resp)
                     raise RuntimeError(err.message)
@@ -90,24 +123,52 @@ class JobManager:
             out_dir = self.core.settings.outputs_dir / subdir
             out_dir.mkdir(parents=True, exist_ok=True)
             filename = f"{job_id}.{ext}"
-            (out_dir / filename).write_bytes(base64.b64decode(raw_b64))
+            out_path = out_dir / filename
+            mime = data.get("mime_type") or ("video/mp4" if kind == "video" else "audio/wav")
+            meta = {
+                "ai_generated": bool(data.get("ai_generated", True)),
+                "model": target.name,
+                "plugin": target.plugin.id,
+                "kind": kind,
+                "prompt": body.get("prompt") or body.get("caption") or "",
+                "seed": data.get("seed") or body.get("seed"),
+                "job_id": job_id,
+                "created": time.time(),
+            }
+            from .provenance import apply_provenance, record_output
+            apply_provenance(out_path, base64.b64decode(raw_b64), mime, meta)
             result: dict[str, Any] = {
                 "url": f"{base_url}/outputs/{subdir}/{filename}",
                 "filename": filename,
-                "mime_type": data.get("mime_type") or ("video/mp4" if kind == "video" else "audio/wav"),
+                "mime_type": mime,
                 "ai_generated": bool(data.get("ai_generated", True)),
             }
+            poster_path: Path | None = None
             poster_b64 = data.get("poster_b64")
             if poster_b64:
                 img_dir = self.core.settings.outputs_dir / "images"
                 img_dir.mkdir(parents=True, exist_ok=True)
                 poster_name = f"{job_id}_poster.png"
-                (img_dir / poster_name).write_bytes(base64.b64decode(poster_b64))
+                poster_path = img_dir / poster_name
+                poster_path.write_bytes(base64.b64decode(poster_b64))
                 result["poster_url"] = f"{base_url}/outputs/images/{poster_name}"
             for k in ("duration_s", "width", "height", "frames", "fps", "sample_rate", "channels", "seed", "task",
                       "fake"):
                 if k in data and data[k] is not None:
                     result[k] = data[k]
+            record_output(
+                self.core.db,
+                out_id=job_id,
+                kind=kind,
+                model=target.name,
+                prompt=str(meta["prompt"]),
+                path=out_path,
+                mime=mime,
+                metadata={**meta, **{k: result[k] for k in ("duration_s", "width", "height", "frames", "fps")
+                                    if k in result}},
+                principal=principal,
+                poster_path=poster_path,
+            )
             done = time.time()
             self.core.db.execute(
                 "UPDATE jobs SET status='completed', progress=1.0, detail='completed', result_json=?, updated=?, "
@@ -133,6 +194,7 @@ class JobManager:
             self.core.db.event(f"job.{kind}.failed", {"id": job_id, "error": str(e)[:300]})
         finally:
             self._tasks.pop(job_id, None)
+            self._targets.pop(job_id, None)
 
     def get(self, job_id: str, kind: str | None = None) -> dict[str, Any] | None:
         if kind:
@@ -153,7 +215,16 @@ class JobManager:
         if not cur:
             raise APIError(404, "not_found_error", f"job '{job_id}' not found")
         t = self._tasks.pop(job_id, None)
+        target = self._targets.pop(job_id, None)
         if t and not t.done():
+            if target and self.core.gateway:
+                async def _notify_runner():
+                    try:
+                        await self.core.gateway.http.post(f"{target.instance.base_url}/jobs/{job_id}/cancel",
+                                                          timeout=2.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                asyncio.create_task(_notify_runner())
             t.cancel()
             now = time.time()
             self.core.db.execute(

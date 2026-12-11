@@ -55,6 +55,8 @@ class Runner:
         self._server = None
         self.app = FastAPI(title=f"moatgate runner {name}", docs_url=None, redoc_url=None)
         self.metrics: dict[str, float] = {}
+        self.jobs: dict[str, dict] = {}
+        self._cancelled_jobs: set[str] = set()
 
         @self.app.get("/health")
         async def health():
@@ -70,12 +72,58 @@ class Runner:
         async def metrics():
             return self.metrics
 
+        @self.app.get("/jobs/{job_id}")
+        async def get_job_status(job_id: str):
+            j = self.jobs.get(job_id)
+            if not j:
+                return JSONResponse({"error": {"message": "job not found", "type": "not_found_error"}}, status_code=404)
+            return j
+
+        @self.app.post("/jobs/{job_id}/cancel")
+        async def cancel_job(job_id: str):
+            self._cancelled_jobs.add(job_id)
+            if job_id in self.jobs:
+                self.jobs[job_id].update(status="cancelled", detail="cancel requested", updated=time.time())
+            self.log(f"job {job_id} cancel requested")
+            return {"id": job_id, "cancelled": True}
+
         @self.app.post("/shutdown")
         async def shutdown():
             self.log("shutdown requested")
             if self._server is not None:
                 self._server.should_exit = True
             return {"ok": True}
+
+    # ---- job progress & cancellation ----
+    def job_start(self, job_id: str, total_steps: int = 4, detail: str = "starting") -> None:
+        self.jobs[job_id] = {
+            "id": job_id,
+            "status": "running",
+            "step": 0,
+            "total_steps": total_steps,
+            "progress": 0.0,
+            "detail": detail,
+            "updated": time.time(),
+        }
+
+    def job_step(self, job_id: str, step: int, total_steps: int, detail: str = "") -> None:
+        prog = max(0.0, min(1.0, step / max(1, total_steps)))
+        cur = self.jobs.setdefault(job_id, {"id": job_id})
+        cur.update(
+            status="running",
+            step=step,
+            total_steps=total_steps,
+            progress=round(prog, 3),
+            detail=detail or f"step {step}/{total_steps}",
+            updated=time.time(),
+        )
+
+    def job_done(self, job_id: str, detail: str = "completed") -> None:
+        if job_id in self.jobs:
+            self.jobs[job_id].update(status="completed", progress=1.0, detail=detail, updated=time.time())
+
+    def job_cancelled(self, job_id: str) -> bool:
+        return job_id in self._cancelled_jobs
 
     # ---- reporting ----
     def log(self, msg: str) -> None:

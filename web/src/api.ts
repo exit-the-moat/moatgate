@@ -213,6 +213,55 @@ export interface JobInfo {
   updated: number;
   finished: number | null;
 }
+export interface OutputItem {
+  id: string;
+  kind: string;
+  model: string;
+  prompt: string;
+  url: string;
+  poster_url?: string;
+  mime: string;
+  size_bytes: number;
+  metadata: Record<string, any>;
+  pinned: boolean;
+  principal: string | null;
+  created: number;
+}
+export interface ConversationSummary {
+  id: string;
+  title: string;
+  model: string;
+  system_prompt: string;
+  message_count: number;
+  created: number;
+  updated: number;
+}
+export interface SuggestedPreset {
+  id: string;
+  name: string;
+  description: string;
+  assignments: Assignment[];
+  warnings: string[];
+  weights_ok: boolean;
+}
+export interface HostHealth {
+  platform: string;
+  hostname: string;
+  fake: boolean;
+  cpu_threads: number;
+  load_avg: number[] | null;
+  uptime_s: number | null;
+  ram_total_gb: number;
+  ram_used_gb: number | null;
+  ram_avail_gb: number | null;
+  swap_total_gb: number;
+  swap_used_gb: number;
+  hugepages_total: number | null;
+  hugepages_free: number | null;
+  disk: { path: string; total_gb: number; used_gb: number; free_gb: number; pct_used: number };
+  tenstorrent: { dev_present: boolean; device_nodes: string[]; cards_count: number; ttsmi_present: boolean };
+  control_plane: { ready_instances: number; total_instances: number; active_jobs: number; telemetry_paused: boolean };
+}
 export interface Validation {
   ok: boolean;
   errors: string[];
@@ -243,4 +292,12 @@ export function fmtDuration(s: number | null | undefined): string {
   if (s == null) return "unknown";
   if (s < 90) return `${Math.round(s)} s`;
   return `${(s / 60).toFixed(s < 600 ? 1 : 0)} min`;
+}
+
+export function fmtBytes(b: number | null | undefined): string {
+  if (b == null) return "0 B";
+  if (b < 1024) return `${b} B`;
+  if (b < 1024 ** 2) return `${(b / 1024).toFixed(1)} KB`;
+  if (b < 1024 ** 3) return `${(b / 1024 ** 2).toFixed(1)} MB`;
+  return `${(b / 1024 ** 3).toFixed(2)} GB`;
 }

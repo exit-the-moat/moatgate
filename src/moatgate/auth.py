@@ -28,13 +28,15 @@ KEY_PREFIX = "sk-mg-"
 SESSION_COOKIE = "moatgate_session"
 CSRF_HEADER = "x-moatgate-csrf"
 SESSION_TTL_S = 7 * 24 * 3600
+ROLES = ("admin", "operator", "user", "viewer")
 
 
 @dataclass
 class Principal:
-    kind: str                        # "admin" | "key"
+    kind: str                        # "admin" | "user" | "key"
     name: str
     is_admin: bool = False
+    role: str = "user"               # "admin" | "operator" | "user" | "viewer"
     key_id: str | None = None
     via: str = "key"                 # "session" | "key"
     models: list[str] | None = None  # None = every model; else fnmatch patterns
@@ -42,6 +44,10 @@ class Principal:
     claude_aliases: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "map": {}})
     rate_limit_rpm: int | None = None
     scopes: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def can_operate(self) -> bool:
+        return self.is_admin or self.role in ("admin", "operator")
 
     def allows_model(self, name: str, modality: str | None = None) -> bool:
         if self.is_admin:
@@ -92,9 +98,17 @@ class AuthStore:
     def bootstrap(self, admin_password: str | None, log) -> None:
         """Generate the admin password and an admin API key at first start; print them once (plan section 6)."""
         if self.db.one("SELECT 1 FROM admin WHERE id=1"):
+            if not self.db.one("SELECT 1 FROM users WHERE username='admin'"):
+                adm = self.db.one("SELECT password_hash, created FROM admin WHERE id=1")
+                self.db.execute("INSERT INTO users(username,role,pw_hash,email,disabled,created) VALUES(?,?,?,?,0,?)",
+                                ("admin", "admin", adm["password_hash"], "", adm["created"]))
             return
         pw = admin_password or secrets.token_urlsafe(12)
-        self.db.execute("INSERT INTO admin(id,password_hash,created) VALUES(1,?,?)", (hash_password(pw), time.time()))
+        pw_h = hash_password(pw)
+        now = time.time()
+        self.db.execute("INSERT INTO admin(id,password_hash,created) VALUES(1,?,?)", (pw_h, now))
+        self.db.execute("INSERT OR REPLACE INTO users(username,role,pw_hash,email,disabled,created) "
+                        "VALUES('admin','admin',?,'',0,?)", (pw_h, now))
         key, _ = self.create_key("admin (first start)", owner="admin", scopes={"admin": True})
         if admin_password:
             log.warning("first start: admin password taken from MOATGATE_ADMIN_PASSWORD (dev only)")
@@ -102,19 +116,103 @@ class AuthStore:
             log.warning("first start: admin password (shown once): %s", pw)
         log.warning("first start: admin API key (shown once): %s", key)
 
-    def set_password(self, pw: str) -> None:
-        self.db.execute("UPDATE admin SET password_hash=? WHERE id=1", (hash_password(pw),))
+    def set_password(self, pw: str, username: str = "admin") -> None:
+        pw_h = hash_password(pw)
+        if username == "admin":
+            self.db.execute("UPDATE admin SET password_hash=? WHERE id=1", (pw_h,))
+        self.db.execute("UPDATE users SET pw_hash=? WHERE username=?", (pw_h, username))
 
-    def check_password(self, pw: str) -> bool:
-        r = self.db.one("SELECT password_hash FROM admin WHERE id=1")
-        return bool(r) and verify_password(pw, r["password_hash"])
+    def check_password(self, pw: str, username: str = "admin") -> str | None:
+        """Verify username/password and return the verified role name, or None on failure."""
+        if username == "admin":
+            r = self.db.one("SELECT password_hash FROM admin WHERE id=1")
+            if r and verify_password(pw, r["password_hash"]):
+                self.db.execute("UPDATE users SET last_seen=? WHERE username='admin'", (time.time(),))
+                return "admin"
+            return None
+        u = self.db.one("SELECT role, pw_hash, disabled FROM users WHERE username=?", (username,))
+        if not u or u["disabled"] or not verify_password(pw, u["pw_hash"]):
+            return None
+        self.db.execute("UPDATE users SET last_seen=? WHERE username=?", (time.time(), username))
+        return u["role"]
+
+    # ---- multi-user accounts & OIDC ----
+    def list_users(self) -> list[dict]:
+        rows = self.db.all("SELECT username,role,email,disabled,created,last_seen FROM users ORDER BY created")
+        return [dict(r) for r in rows]
+
+    def create_user(self, username: str, password: str, role: str = "user", email: str = "") -> dict:
+        if role not in ROLES:
+            raise APIError(400, "invalid_request_error", f"role must be one of {ROLES}")
+        if self.db.one("SELECT 1 FROM users WHERE username=?", (username,)):
+            raise APIError(409, "invalid_request_error", f"user '{username}' already exists")
+        now = time.time()
+        self.db.execute(
+            "INSERT INTO users(username,role,pw_hash,email,disabled,created) VALUES(?,?,?,?,0,?)",
+            (username, role, hash_password(password), email, now),
+        )
+        self.db.event("user.create", {"username": username, "role": role})
+        return {"username": username, "role": role, "email": email, "disabled": 0, "created": now, "last_seen": None}
+
+    def update_user(self, username: str, role: str | None = None, password: str | None = None,
+                    email: str | None = None, disabled: bool | None = None) -> dict:
+        if not self.db.one("SELECT 1 FROM users WHERE username=?", (username,)):
+            raise APIError(404, "not_found_error", f"user '{username}' not found")
+        if role is not None:
+            if role not in ROLES:
+                raise APIError(400, "invalid_request_error", f"role must be one of {ROLES}")
+            if username == "admin" and role != "admin":
+                raise APIError(400, "invalid_request_error", "cannot demote built-in admin account")
+            self.db.execute("UPDATE users SET role=? WHERE username=?", (role, username))
+        if password is not None:
+            self.set_password(password, username=username)
+        if email is not None:
+            self.db.execute("UPDATE users SET email=? WHERE username=?", (email, username))
+        if disabled is not None:
+            if username == "admin" and disabled:
+                raise APIError(400, "invalid_request_error", "cannot disable built-in admin account")
+            self.db.execute("UPDATE users SET disabled=? WHERE username=?", (int(disabled), username))
+        r = self.db.one("SELECT username,role,email,disabled,created,last_seen FROM users WHERE username=?", (username,))
+        self.db.event("user.update", {"username": username})
+        return dict(r)
+
+    def delete_user(self, username: str) -> None:
+        if username == "admin":
+            raise APIError(400, "invalid_request_error", "cannot delete built-in admin account")
+        self.db.execute("DELETE FROM users WHERE username=?", (username,))
+        self.db.execute("DELETE FROM sessions WHERE principal=?", (username,))
+        self.db.event("user.delete", {"username": username})
+
+    def get_oidc_config(self) -> dict:
+        raw = self.db.get_meta("oidc_config")
+        cfg = json.loads(raw) if raw else {
+            "enabled": False,
+            "issuer_url": "",
+            "client_id": "",
+            "redirect_uri": "",
+            "default_role": "user",
+            "scopes": "openid profile email",
+        }
+        has_secret = bool(cfg.pop("client_secret", None))
+        return {**cfg, "client_secret_set": has_secret}
+
+    def set_oidc_config(self, body: dict) -> dict:
+        cur = json.loads(self.db.get_meta("oidc_config") or "{}")
+        for k in ("enabled", "issuer_url", "client_id", "redirect_uri", "default_role", "scopes"):
+            if k in body and body[k] is not None:
+                cur[k] = body[k]
+        if body.get("client_secret"):
+            cur["client_secret"] = body["client_secret"]
+        self.db.set_meta("oidc_config", json.dumps(cur))
+        self.db.event("auth.oidc_config", {"enabled": bool(cur.get("enabled")), "issuer_url": cur.get("issuer_url")})
+        return self.get_oidc_config()
 
     # ---- sessions ----
-    def new_session(self) -> str:
+    def new_session(self, principal: str = "admin") -> str:
         token = secrets.token_urlsafe(32)
         now = time.time()
         self.db.execute("INSERT INTO sessions(token_hash,principal,created,expires) VALUES(?,?,?,?)",
-                        (_sha(token), "admin", now, now + SESSION_TTL_S))
+                        (_sha(token), principal, now, now + SESSION_TTL_S))
         return token
 
     def end_session(self, token: str) -> None:
@@ -124,7 +222,14 @@ class AuthStore:
         r = self.db.one("SELECT principal, expires FROM sessions WHERE token_hash=?", (_sha(token),))
         if not r or r["expires"] < time.time():
             return None
-        return Principal(kind="admin", name="admin", is_admin=True, via="session")
+        uname = r["principal"] or "admin"
+        if uname == "admin":
+            return Principal(kind="admin", name="admin", is_admin=True, role="admin", via="session")
+        u = self.db.one("SELECT username,role,disabled FROM users WHERE username=?", (uname,))
+        if not u or u["disabled"]:
+            return None
+        role = u["role"]
+        return Principal(kind="user", name=u["username"], is_admin=(role == "admin"), role=role, via="session")
 
     # ---- API keys ----
     def create_key(self, name: str, owner: str = "admin", scopes: dict | None = None,
@@ -185,8 +290,10 @@ class AuthStore:
             return None
         self.db.execute("UPDATE api_keys SET last_used=? WHERE id=?", (time.time(), kid))
         scopes = json.loads(r["scopes"])
+        is_admin = bool(scopes.get("admin"))
         return Principal(
-            kind="key", name=r["name"], key_id=kid, via="key", is_admin=bool(scopes.get("admin")),
+            kind="key", name=r["name"], key_id=kid, via="key", is_admin=is_admin,
+            role="admin" if is_admin else "user",
             models=scopes.get("models"), modalities=scopes.get("modalities"),
             claude_aliases=json.loads(r["claude_aliases"]), rate_limit_rpm=r["rate_limit_rpm"], scopes=scopes)
 
@@ -239,3 +346,14 @@ async def require_admin(request: Request) -> Principal:
     if not p.is_admin:
         raise APIError(403, "permission_error", "admin only")
     return p
+
+
+async def require_operator(request: Request) -> Principal:
+    p = await get_principal(request)
+    if not p.can_operate:
+        raise APIError(403, "permission_error", "operator or admin role required")
+    return p
+
+
+async def require_viewer(request: Request) -> Principal:
+    return await get_principal(request)

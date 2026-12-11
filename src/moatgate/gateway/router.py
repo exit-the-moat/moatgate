@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 from dataclasses import dataclass
@@ -47,6 +48,39 @@ class Gateway:
         self.core = core
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=None))
         self._rr: dict[str, int] = {}
+        self._prefix_owner: dict[str, dict[str, str]] = {}
+        self.prefix_hits: int = 0
+        self.prefix_misses: int = 0
+
+    def prefix_stats(self) -> dict:
+        total = self.prefix_hits + self.prefix_misses
+        return {
+            "hits": self.prefix_hits,
+            "misses": self.prefix_misses,
+            "hit_rate": round(self.prefix_hits / total, 3) if total else 0.0,
+            "tracked_prefixes": sum(len(v) for v in self._prefix_owner.values()),
+        }
+
+    @staticmethod
+    def prefix_hash(messages: Any = None, system: Any = None, extra: str = "") -> str | None:
+        """Compute a short deterministic hash of system prompt + first user turn for KV-cache affinity."""
+        parts: list[str] = []
+        if system:
+            parts.append(system if isinstance(system, str) else json.dumps(system, sort_keys=True))
+        if isinstance(messages, list):
+            for msg in messages[:3]:
+                if isinstance(msg, dict):
+                    role = msg.get("role", "")
+                    content = msg.get("content", "")
+                    if isinstance(content, list):
+                        content = json.dumps(content, sort_keys=True)
+                    parts.append(f"{role}:{str(content)[:512]}")
+        if extra:
+            parts.append(extra[:256])
+        raw = "|".join(parts).strip()
+        if not raw:
+            return None
+        return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -115,7 +149,7 @@ class Gateway:
         return list(cp.assignments) if cp else []
 
     async def resolve(self, requested: str, principal: Principal, modality: str | None = None,
-                      route: str | None = None) -> Target:
+                      route: str | None = None, prefix_key: str | None = None) -> Target:
         name, p = self.lookup(requested, principal)
         if modality and p.manifest.modality != modality:
             raise APIError(400, "invalid_request_error", f"model '{name}' is a {p.manifest.modality} model and "
@@ -123,7 +157,7 @@ class Gateway:
         if route and route not in p.manifest.api and not (route == "POST /v1/messages" and
                                                           "POST /v1/chat/completions" in p.manifest.api):
             raise APIError(400, "invalid_request_error", f"model '{name}' does not offer {route}", param="model")
-        inst = self.pick(name)
+        inst = self.pick(name, prefix_key=prefix_key)
         if inst:
             return Target(name, p, inst)
         ctl = self.core.controller
@@ -170,16 +204,34 @@ class Gateway:
                            anthropic_status=529)
         return Target(name, p, inst)
 
-    def pick(self, name: str) -> Instance | None:
-        """Least loaded ready instance; round robin among equals (copies mode = several instances, one name)."""
+    def pick(self, name: str, prefix_key: str | None = None) -> Instance | None:
+        """Prefix-aware + least-loaded routing across ready replicas (supports copies mode)."""
         ready = [i for i in self.core.controller.instances_for_model(name) if i.accepting and i.state == "ready"]
         if not ready:
             return None
+        if prefix_key and len(ready) > 1:
+            by_key = {i.key: i for i in ready}
+            min_load = min(i.inflight + i.waiting for i in ready)
+            owners = self._prefix_owner.setdefault(name, {})
+            preferred_key = owners.get(prefix_key)
+            if preferred_key and preferred_key in by_key:
+                pref = by_key[preferred_key]
+                # Stick to the same replica if it isn't much busier than alternatives or has queue room.
+                if (pref.inflight + pref.waiting) <= min_load + 1:
+                    self.prefix_hits += 1
+                    return pref
+            self.prefix_misses += 1
         n = self._rr.get(name, 0)
         self._rr[name] = n + 1
         ready.sort(key=lambda i: (i.inflight + i.waiting))
         best = [i for i in ready if i.inflight + i.waiting == ready[0].inflight + ready[0].waiting]
-        return best[n % len(best)]
+        chosen = best[n % len(best)]
+        if prefix_key:
+            owners = self._prefix_owner.setdefault(name, {})
+            if len(owners) > 1000:
+                owners.clear()
+            owners[prefix_key] = chosen.key
+        return chosen
 
     # ------------------------------------------------------------------ admission
     async def acquire(self, inst: Instance) -> None:

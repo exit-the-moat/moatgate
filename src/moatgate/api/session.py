@@ -15,19 +15,21 @@ router = APIRouter(prefix="/api")
 
 class LoginBody(BaseModel):
     password: str
+    username: str = "admin"
 
 
 @router.post("/auth/login")
 async def login(body: LoginBody, request: Request, response: Response):
     store = request.app.state.auth
-    if not store.check_password(body.password):
-        request.app.state.db.event("auth.login_failed", {})
-        raise APIError(401, "authentication_error", "wrong password")
-    tok = store.new_session()
+    role = store.check_password(body.password, username=body.username)
+    if not role:
+        request.app.state.db.event("auth.login_failed", {"username": body.username})
+        raise APIError(401, "authentication_error", "wrong username or password")
+    tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https", path="/")
-    request.app.state.db.event("auth.login", {}, "admin")
-    return {"ok": True, "csrf_header": "x-moatgate-csrf"}
+    request.app.state.db.event("auth.login", {"role": role}, body.username)
+    return {"ok": True, "username": body.username, "role": role, "csrf_header": "x-moatgate-csrf"}
 
 
 @router.post("/auth/logout")
@@ -41,7 +43,42 @@ async def logout(request: Request, response: Response):
 
 @router.get("/auth/me")
 async def me(p: Principal = Depends(get_principal)):
-    return {"kind": p.kind, "name": p.name, "is_admin": p.is_admin, "via": p.via, "key_id": p.key_id}
+    return {"kind": p.kind, "name": p.name, "role": p.role, "is_admin": p.is_admin, "via": p.via, "key_id": p.key_id}
+
+
+def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin",
+                                     scopes: dict[str, Any] | None = None) -> None:
+    """Enforce hosted-service notice 428 guardrail when Drama 3 (hosted_service=='notice') is shared beyond admin."""
+    core = getattr(request.app.state, "core", None)
+    if not core:
+        return
+    drama = core.registry.get("drama3")
+    if not drama:
+        return
+    scopes = scopes or {}
+    is_shared_scope = target_owner != "admin" or not scopes.get("admin")
+    if not is_shared_scope:
+        return
+    # Check if models scope excludes drama3 models completely
+    drama_models = set(drama.manifest.model_names)
+    allowed_models = scopes.get("models")
+    allowed_mods = scopes.get("modalities")
+    if allowed_mods is not None and drama.manifest.modality not in allowed_mods:
+        return
+    if allowed_models is not None:
+        import fnmatch
+        if not any(any(fnmatch.fnmatchcase(dm, pat) for pat in allowed_models) for dm in drama_models):
+            return
+    row = core.db.one("SELECT only_me, operator_terms_accepted FROM licence_notices WHERE plugin_id='drama3'")
+    if row and row["operator_terms_accepted"]:
+        return
+    raise APIError(
+        428,
+        "precondition_required",
+        "Drama 3 carries a hosted-service notice: review and accept operator terms before sharing with other "
+        "users or non-admin API keys (POST /api/licences/drama3/acknowledge).",
+        extra={"plugin": "drama3", "licence": drama.manifest.licence.model_dump()},
+    )
 
 
 class PasswordBody(BaseModel):
@@ -81,6 +118,7 @@ async def list_keys(request: Request, p: Principal = Depends(require_admin)):
 
 @router.post("/keys", status_code=201)
 async def create_key(body: KeyBody, request: Request, p: Principal = Depends(require_admin)):
+    _check_hosted_service_guardrail(request, body.owner, body.scopes)
     key, info = request.app.state.auth.create_key(body.name, body.owner, body.scopes, body.claude_aliases,
                                                    body.rate_limit_rpm, body.expires)
     return {"key": key, "shown_once": True, **info}
@@ -108,3 +146,125 @@ async def events(request: Request, limit: int = 100, p: Principal = Depends(requ
     rows = request.app.state.db.all("SELECT * FROM events ORDER BY id DESC LIMIT ?", (min(limit, 1000),))
     return {"data": [{"id": r["id"], "ts": r["ts"], "kind": r["kind"], "principal": r["principal"],
                       "detail": json.loads(r["detail"])} for r in rows]}
+
+
+# ---------------------------------------------------------------- users & OIDC & licence notices
+class UserCreateBody(BaseModel):
+    username: str = Field(min_length=2, max_length=60, pattern=r"^[a-z0-9][a-z0-9._-]*$")
+    password: str = Field(min_length=8)
+    role: str = "user"
+    email: str = ""
+
+
+class UserPatchBody(BaseModel):
+    role: str | None = None
+    password: str | None = Field(default=None, min_length=8)
+    email: str | None = None
+    disabled: bool | None = None
+
+
+@router.get("/users")
+async def list_users(request: Request, p: Principal = Depends(require_admin)):
+    return {"data": request.app.state.auth.list_users()}
+
+
+@router.post("/users", status_code=201)
+async def create_user(body: UserCreateBody, request: Request, p: Principal = Depends(require_admin)):
+    if body.role != "admin":
+        _check_hosted_service_guardrail(request, body.username, {"admin": False})
+    return request.app.state.auth.create_user(body.username, body.password, body.role, body.email)
+
+
+@router.patch("/users/{username}")
+async def patch_user(username: str, body: UserPatchBody, request: Request, p: Principal = Depends(require_admin)):
+    return request.app.state.auth.update_user(username, **body.model_dump())
+
+
+@router.delete("/users/{username}")
+async def remove_user(username: str, request: Request, p: Principal = Depends(require_admin)):
+    request.app.state.auth.delete_user(username)
+    return {"ok": True}
+
+
+class OidcBody(BaseModel):
+    enabled: bool | None = None
+    issuer_url: str | None = None
+    client_id: str | None = None
+    client_secret: str | None = None
+    redirect_uri: str | None = None
+    default_role: str | None = None
+    scopes: str | None = None
+
+
+@router.get("/auth/oidc")
+async def get_oidc(request: Request, p: Principal = Depends(require_admin)):
+    return request.app.state.auth.get_oidc_config()
+
+
+@router.put("/auth/oidc")
+async def put_oidc(body: OidcBody, request: Request, p: Principal = Depends(require_admin)):
+    return request.app.state.auth.set_oidc_config(body.model_dump())
+
+
+class LicenceAckBody(BaseModel):
+    only_me: bool = True
+    operator_terms_accepted: bool = False
+
+
+@router.get("/licences")
+async def list_licences(request: Request, p: Principal = Depends(require_admin)):
+    import time
+    core = getattr(request.app.state, "core", None)
+    db = request.app.state.db
+    notices = {r["plugin_id"]: dict(r) for r in db.all("SELECT * FROM licence_notices ORDER BY plugin_id")}
+    if core:
+        for pid, pl in sorted(core.registry.plugins.items()):
+            if pid not in notices:
+                m = pl.manifest
+                notices[pid] = {
+                    "plugin_id": pid,
+                    "version": m.version,
+                    "licence_name": m.licence.spdx,
+                    "hosted_service": m.licence.hosted_service,
+                    "osi": int(bool(m.licence.osi)),
+                    "attribution": int(bool(m.licence.attribution)),
+                    "ai_disclosure": int(bool(m.licence.ai_disclosure)),
+                    "only_me": 1,
+                    "operator_terms_accepted": 0,
+                    "notice_path": "",
+                    "reviewed_by": None,
+                    "reviewed_at": None,
+                }
+        archived = []
+        if core.settings.licences_dir.is_dir():
+            for d in sorted(core.settings.licences_dir.iterdir()):
+                if d.is_dir():
+                    archived.append({"repo": d.name, "files": sorted(f.name for f in d.iterdir() if f.is_file())})
+        return {"notices": list(notices.values()), "archived": archived, "ts": time.time()}
+    return {"notices": list(notices.values()), "archived": []}
+
+
+@router.post("/licences/{pid}/acknowledge")
+async def acknowledge_licence(pid: str, body: LicenceAckBody, request: Request, p: Principal = Depends(require_admin)):
+    import time
+    core = getattr(request.app.state, "core", None)
+    pl = core.registry.get(pid) if core else None
+    if not pl:
+        raise APIError(404, "not_found_error", f"plugin '{pid}' not found")
+    if not body.only_me and pl.manifest.licence.hosted_service == "notice" and not body.operator_terms_accepted:
+        raise APIError(428, "precondition_required",
+                         f"{pid} requires accepting hosted-service operator terms before sharing beyond admin")
+    m = pl.manifest
+    request.app.state.db.execute(
+        "INSERT OR REPLACE INTO licence_notices(plugin_id,version,licence_name,hosted_service,osi,"
+        "attribution,ai_disclosure,only_me,operator_terms_accepted,notice_path,reviewed_by,reviewed_at) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (pid, m.version, m.licence.spdx, m.licence.hosted_service, int(bool(m.licence.osi)),
+         int(bool(m.licence.attribution)), int(bool(m.licence.ai_disclosure)), int(body.only_me),
+         int(body.operator_terms_accepted), "", p.name, time.time()),
+    )
+    request.app.state.db.event("licence.acknowledge", {"plugin": pid, "only_me": body.only_me,
+                                                       "operator_terms_accepted": body.operator_terms_accepted},
+                               p.name)
+    row = request.app.state.db.one("SELECT * FROM licence_notices WHERE plugin_id=?", (pid,))
+    return dict(row) if row else {"plugin_id": pid, "only_me": int(body.only_me)}

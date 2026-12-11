@@ -8,9 +8,9 @@ import time
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
 
-from ..auth import Principal, require_admin
+from ..auth import Principal, get_principal, require_admin
 from ..control.controller import PlanError
-from ..control.plans import Plan
+from ..control.plans import Plan, suggested_presets
 from ..errors import APIError
 from .sse import queue_stream, sse, sse_event
 
@@ -323,12 +323,22 @@ class ModelSettings(BaseModel):
 @router.put("/models/{name}/settings")
 async def set_model_settings(name: str, body: ModelSettings, request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
-    if not c.registry.by_model(name):
+    pl = c.registry.by_model(name)
+    if not pl:
         raise APIError(404, "not_found_error", f"model '{name}' not found")
     for f, allowed in (("sampling_policy_openai", ("reject", "clamp")), ("sampling_policy_anthropic",
                                                                            ("reject", "clamp"))):
         if getattr(body, f) not in allowed:
             raise APIError(400, "invalid_request_error", f"{f} must be one of {allowed}")
+    if body.allowed_for != "local" and pl.manifest.licence.hosted_service == "notice":
+        n_row = c.db.one("SELECT operator_terms_accepted FROM licence_notices WHERE plugin_id=?", (pl.id,))
+        if not (n_row and n_row["operator_terms_accepted"]):
+            raise APIError(
+                428,
+                "precondition_required",
+                f"{pl.id} requires accepting hosted-service operator terms before setting allowed_for={body.allowed_for}",
+                extra={"plugin": pl.id, "licence": pl.manifest.licence.model_dump()},
+            )
     c.db.execute("INSERT INTO model_settings(name,body) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body",
                  (name, body.model_dump_json()))
     c.db.event("model.settings", {"name": name, **body.model_dump()}, p.name)
@@ -362,5 +372,228 @@ async def telemetry(request: Request, p: Principal = Depends(require_admin)):
             except Exception:  # noqa: BLE001
                 pass
         inst_rows.append({"key": i.key, "inflight": i.inflight, "waiting": i.waiting, "metrics": metrics})
-    return {"ts": now, "host": {"cpu_threads": inv.host_cpu_threads, "ram_gb": inv.host_ram_gb},
-            "cards": cards, "instances": inst_rows}
+    return {
+        "ts": now,
+        "host": {"cpu_threads": inv.host_cpu_threads, "ram_gb": inv.host_ram_gb},
+        "cards": cards,
+        "instances": inst_rows,
+        "prefix_routing": c.gateway.prefix_stats() if c.gateway else {},
+        "telemetry_paused": c.telemetry.is_paused,
+    }
+
+
+@router.get("/plans/suggested")
+async def plans_suggested(request: Request, reserve_free: int = 0, p: Principal = Depends(require_admin)):
+    c = core(request)
+    return {"data": suggested_presets(c.registry, c.inventory(), c.downloads.weights_ready,
+                                       reserve_free=max(0, reserve_free))}
+
+
+class DiagnoseBody(BaseModel):
+    reset_probe: bool = False
+
+
+@router.post("/cards/diagnose")
+async def cards_diagnose(request: Request, body: DiagnoseBody | None = None,
+                         p: Principal = Depends(require_admin)):
+    from ..control.telemetry import diagnose_cards
+    c = core(request)
+    c.telemetry.pause(20)
+    try:
+        return diagnose_cards(c, reset_probe=bool(body and body.reset_probe))
+    finally:
+        c.telemetry.resume()
+
+
+@router.get("/telemetry/history")
+async def telemetry_history(request: Request, card: int | None = None, minutes: int = 60, limit: int = 300,
+                            p: Principal = Depends(require_admin)):
+    c = core(request)
+    return {"data": c.telemetry.history(card=card, minutes=minutes, limit=limit), "paused": c.telemetry.is_paused}
+
+
+@router.post("/telemetry/pause")
+async def telemetry_pause(request: Request, seconds: float = 60.0, p: Principal = Depends(require_admin)):
+    return core(request).telemetry.pause(seconds)
+
+
+@router.post("/telemetry/resume")
+async def telemetry_resume(request: Request, p: Principal = Depends(require_admin)):
+    return core(request).telemetry.resume()
+
+
+@router.get("/host/health")
+async def get_host_health(request: Request, p: Principal = Depends(require_admin)):
+    from ..control.telemetry import host_health
+    return host_health(core(request))
+
+
+# ---------------------------------------------------------------- storage
+@router.get("/storage")
+async def storage_summary(request: Request, p: Principal = Depends(require_admin)):
+    return core(request).storage.summary()
+
+
+@router.delete("/storage/weights/{model_id:path}")
+async def storage_delete_weight(model_id: str, request: Request, p: Principal = Depends(require_admin)):
+    return core(request).storage.delete_weight(model_id, p.name)
+
+
+@router.delete("/storage/caches/{cache_name}")
+async def storage_delete_cache(cache_name: str, request: Request, p: Principal = Depends(require_admin)):
+    return core(request).storage.delete_cache(cache_name, p.name)
+
+
+class PruneBody(BaseModel):
+    older_than_days: float = Field(default=30.0, ge=0.0)
+
+
+@router.post("/storage/outputs/prune")
+async def storage_prune_outputs(body: PruneBody, request: Request, p: Principal = Depends(require_admin)):
+    return core(request).storage.prune_outputs(body.older_than_days, p.name)
+
+
+# ---------------------------------------------------------------- outputs gallery
+def _output_row(r, base_url: str, outputs_dir) -> dict:
+    from pathlib import Path
+    p = Path(r["path"])
+    try:
+        rel = p.relative_to(outputs_dir).as_posix()
+        url = f"{base_url}/outputs/{rel}"
+    except ValueError:
+        url = ""
+    poster_url = ""
+    if r["poster_path"]:
+        try:
+            rel_p = Path(r["poster_path"]).relative_to(outputs_dir).as_posix()
+            poster_url = f"{base_url}/outputs/{rel_p}"
+        except ValueError:
+            pass
+    return {
+        "id": r["id"],
+        "kind": r["kind"],
+        "model": r["model"],
+        "prompt": r["prompt"],
+        "url": url,
+        "poster_url": poster_url,
+        "mime": r["mime"],
+        "size_bytes": r["size_bytes"],
+        "metadata": json.loads(r["metadata_json"] or "{}"),
+        "pinned": bool(r["pinned"]),
+        "principal": r["principal"],
+        "created": r["created"],
+    }
+
+
+@router.get("/outputs")
+async def list_outputs(request: Request, kind: str | None = None, limit: int = 100,
+                       p: Principal = Depends(get_principal)):
+    c = core(request)
+    base = str(request.base_url).rstrip("/")
+    if kind:
+        rows = c.db.all("SELECT * FROM outputs WHERE kind=? ORDER BY created DESC LIMIT ?",
+                        (kind, min(max(1, limit), 500)))
+    else:
+        rows = c.db.all("SELECT * FROM outputs ORDER BY created DESC LIMIT ?", (min(max(1, limit), 500),))
+    return {"data": [_output_row(r, base, c.settings.outputs_dir) for r in rows]}
+
+
+class OutputPatchBody(BaseModel):
+    pinned: bool
+
+
+@router.patch("/outputs/{out_id}")
+async def patch_output(out_id: str, body: OutputPatchBody, request: Request, p: Principal = Depends(get_principal)):
+    c = core(request)
+    if not c.db.one("SELECT 1 FROM outputs WHERE id=?", (out_id,)):
+        raise APIError(404, "not_found_error", f"output '{out_id}' not found")
+    c.db.execute("UPDATE outputs SET pinned=? WHERE id=?", (int(body.pinned), out_id))
+    r = c.db.one("SELECT * FROM outputs WHERE id=?", (out_id,))
+    base = str(request.base_url).rstrip("/")
+    return _output_row(r, base, c.settings.outputs_dir)
+
+
+@router.delete("/outputs/{out_id}")
+async def delete_output(out_id: str, request: Request, p: Principal = Depends(get_principal)):
+    from pathlib import Path
+    c = core(request)
+    r = c.db.one("SELECT * FROM outputs WHERE id=?", (out_id,))
+    if not r:
+        raise APIError(404, "not_found_error", f"output '{out_id}' not found")
+    for p_str in (r["path"], r["poster_path"]):
+        if not p_str:
+            continue
+        fp = Path(p_str)
+        fp.unlink(missing_ok=True)
+        fp.with_name(fp.name + ".meta.json").unlink(missing_ok=True)
+    c.db.execute("DELETE FROM outputs WHERE id=?", (out_id,))
+    return {"deleted": out_id}
+
+
+# ---------------------------------------------------------------- persistent chat conversations
+class ConversationBody(BaseModel):
+    title: str = "New Chat"
+    model: str = ""
+    system_prompt: str = ""
+    messages: list[dict] = Field(default_factory=list)
+
+
+@router.get("/conversations")
+async def list_conversations(request: Request, limit: int = 100, p: Principal = Depends(get_principal)):
+    rows = core(request).db.all(
+        "SELECT id,title,model,system_prompt,messages_json,principal,created,updated "
+        "FROM conversations ORDER BY updated DESC LIMIT ?",
+        (min(max(1, limit), 300),),
+    )
+    return {"data": [{
+        "id": r["id"], "title": r["title"], "model": r["model"], "system_prompt": r["system_prompt"],
+        "message_count": len(json.loads(r["messages_json"] or "[]")),
+        "principal": r["principal"], "created": r["created"], "updated": r["updated"],
+    } for r in rows]}
+
+
+@router.post("/conversations", status_code=201)
+async def create_conversation(body: ConversationBody, request: Request, p: Principal = Depends(get_principal)):
+    import uuid
+    cid = f"conv_{uuid.uuid4().hex[:12]}"
+    now = time.time()
+    core(request).db.execute(
+        "INSERT INTO conversations(id,title,model,system_prompt,messages_json,principal,created,updated) "
+        "VALUES(?,?,?,?,?,?,?,?)",
+        (cid, body.title[:200], body.model, body.system_prompt, json.dumps(body.messages), p.name, now, now),
+    )
+    return {"id": cid, "title": body.title[:200], "model": body.model, "system_prompt": body.system_prompt,
+            "messages": body.messages, "principal": p.name, "created": now, "updated": now}
+
+
+@router.get("/conversations/{cid}")
+async def get_conversation(cid: str, request: Request, p: Principal = Depends(get_principal)):
+    r = core(request).db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    if not r:
+        raise APIError(404, "not_found_error", f"conversation '{cid}' not found")
+    return {
+        "id": r["id"], "title": r["title"], "model": r["model"], "system_prompt": r["system_prompt"],
+        "messages": json.loads(r["messages_json"] or "[]"),
+        "principal": r["principal"], "created": r["created"], "updated": r["updated"],
+    }
+
+
+@router.put("/conversations/{cid}")
+async def update_conversation(cid: str, body: ConversationBody, request: Request,
+                              p: Principal = Depends(get_principal)):
+    c = core(request)
+    if not c.db.one("SELECT 1 FROM conversations WHERE id=?", (cid,)):
+        raise APIError(404, "not_found_error", f"conversation '{cid}' not found")
+    now = time.time()
+    c.db.execute(
+        "UPDATE conversations SET title=?, model=?, system_prompt=?, messages_json=?, updated=? WHERE id=?",
+        (body.title[:200], body.model, body.system_prompt, json.dumps(body.messages), now, cid),
+    )
+    return {"id": cid, "title": body.title[:200], "model": body.model, "system_prompt": body.system_prompt,
+            "messages": body.messages, "updated": now}
+
+
+@router.delete("/conversations/{cid}")
+async def delete_conversation(cid: str, request: Request, p: Principal = Depends(get_principal)):
+    core(request).db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+    return {"deleted": cid}

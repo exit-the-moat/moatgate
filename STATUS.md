@@ -23,10 +23,21 @@ H3 never goes into Moatgate or any hosted service without flow-down terms and ex
   **Plugins & updates**, added card reset / inventory override / third-party index management in **Settings**, and
   surfaced OSI / attribution / AI-disclosure flags in **Models & downloads**.
 - **Plugins (11 total)**:
-  - Updated: `qwen38-27b` (`1.1.0`, added `4card` TP=4 262k context topology from Ep5).
-  - Official: `drama3`, `whisper`, `qwen-image-2512` (2512 + Edit-2511), `wan22-a14b` (T2V/I2V/Lightning/Distill),
-    `ltx25` (2card/4card-tp4/4card-2x2), `inkling2-mini` (1/2/4 cards, 1M context), `minimax-music3` (1/2/3/4 cards).
-  - Experimental (unreleased episodes / research): `qwen-image-21`, `qwen4-35b-a3b` (DFlash2 + Paged-KV), `seedvr2-7b`.
+  - Updated with real card bridge adapters (`moatgate_runner.bridge`): `qwen38-27b` (`1.2.0`), `qwen4-35b-a3b` (`1.1.0`),
+    `inkling2-mini` (`1.1.0`), `drama3` (`1.1.0`), `qwen-image-2512` (`1.1.0`), `qwen-image-21` (`1.1.0`),
+    `wan22-a14b` (`1.1.0`), `ltx25` (`1.1.0`), `seedvr2-7b` (`1.1.0`), `minimax-music3` (`1.1.0`), plus `whisper` (CPU).
+- **Full-Platform Control Plane & Security**:
+  - Added DB migration #3 (`telemetry_history`, `outputs`, `conversations`, `users`, `licence_notices`, `builds`),
+    `TelemetrySampler` + `host_health()` + `diagnose_cards()`, `StorageManager` (safe weights/cache delete + output pruning),
+    and `PluginBuilder` (`runtime`/`compile` build runner) + `run_smoke` (`POST /api/plugins/{pid}/smoke`).
+  - Added prefix-aware multi-replica routing (`Gateway.pick` + stats), `suggested_presets(reserve_free=...)`,
+    runner job step progress + cancellation endpoints, PNG `tEXt` + WAV `RIFF/LIST/INFO` + `.meta.json` provenance
+    embedding, licence file archiving + Linux `posix_fadvise`, multi-user RBAC (`admin|operator|user|viewer`),
+    OIDC configuration, and Drama 3 `428` hosted-service operator terms guardrail.
+  - Upgraded Web UI with **Outputs** gallery (`Outputs.tsx`), **System** (`System.tsx`: host health, diagnostics,
+    storage manager, builds, licences), **Card plan** (suggested presets, optional "Leave 1 card free", per-card keep-free,
+    fill copies, live telemetry), **Playground** (persistent conversations + job step details), and **API & Access**
+    (users/RBAC, OIDC config, 428 Drama 3 notice modal).
 
 Renamed from Drawbridge on 14 Nov (DECISIONS D-30): GitHub repos, local folders and the signing key folder
 (`%USERPROFILE%\.moatgate\index-signing\`) all use the new name.

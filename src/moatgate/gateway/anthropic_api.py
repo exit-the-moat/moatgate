@@ -190,7 +190,8 @@ async def messages(request: Request, p: Principal = Depends(get_principal)):
     if mt < 1:
         raise APIError(400, "invalid_request_error", "max_tokens must be at least 1", param="max_tokens")
     g = gw(request)
-    t = await g.resolve(model, p, "chat", "POST /v1/messages")
+    prefix_key = Gateway.prefix_hash(body.get("messages"), body.get("system"))
+    t = await g.resolve(model, p, "chat", "POST /v1/messages", prefix_key=prefix_key)
     req, ctx = to_openai(body, t, warnings)
     apply_sampling(req, t, model_settings(g.core.db, t.name)["sampling_policy_anthropic"], warnings)
     cap_tokens(req, t)
@@ -205,7 +206,7 @@ async def messages(request: Request, p: Principal = Depends(get_principal)):
     req["stream"] = True
     req["stream_options"] = {"include_usage": True}
     await g.acquire(inst)
-    return StreamingResponse(stream_messages(g, t, req, ctx), media_type="text/event-stream",
+    return StreamingResponse(stream_messages(g, t, req, ctx, request=request), media_type="text/event-stream",
                              headers={**warn_headers(warnings), "cache-control": "no-cache"})
 
 
@@ -248,7 +249,7 @@ def _ev(typ: str, data: dict) -> str:
     return f"event: {typ}\ndata: {json.dumps({'type': typ, **data})}\n\n"
 
 
-async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict):
+async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: Request | None = None):
     """Messages SSE order: message_start, (content_block_start, *_delta, content_block_stop)*, message_delta,
     message_stop; ping events while the local prefill runs (a 32k prompt takes seconds to the first token)."""
     inst = t.instance
@@ -265,6 +266,8 @@ async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict):
                 await q.put(("error", g.runner_error(r)))
                 return
             async for line in r.aiter_lines():
+                if request is not None and await request.is_disconnected():
+                    break
                 await q.put(("line", line))
         except Exception as e:  # noqa: BLE001
             await q.put(("error", APIError(502, "api_error", f"runner stream failed: {type(e).__name__}")))
@@ -319,9 +322,13 @@ async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict):
         yield _ev("ping", {})
         done = False
         while not done:
+            if request is not None and await request.is_disconnected():
+                return
             try:
                 kind, val = await asyncio.wait_for(q.get(), 10.0)
             except asyncio.TimeoutError:
+                if request is not None and await request.is_disconnected():
+                    return
                 yield _ev("ping", {})
                 continue
             if kind == "end":

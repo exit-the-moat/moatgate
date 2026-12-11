@@ -153,6 +153,22 @@ class Downloads:
         p = self.path(repo, revision)
         p.mkdir(parents=True, exist_ok=True)
         (p / "FAKE_DOWNLOAD.txt").write_text(f"fake download of {repo}@{revision} (Moatgate fake mode)\n")
+        (p / "LICENCE.txt").write_text(f"Licence record for {repo}@{revision}: {e.get('licence', 'unknown')}\n")
+        self._archive_licences(repo, revision, p)
+
+    def _archive_licences(self, repo: str, revision: str, target: Path) -> None:
+        """Archive LICENCE/LICENSE/NOTICE/COPYING files into licences_dir after download."""
+        dest = self.s.licences_dir / f"{repo.replace('/', '__')}@{revision}"
+        dest.mkdir(parents=True, exist_ok=True)
+        for p in target.rglob("*"):
+            if not p.is_file() or ".cache" in p.parts:
+                continue
+            low = p.name.lower()
+            if low.startswith(("licence", "license", "notice", "copying")):
+                try:
+                    shutil.copy2(p, dest / p.name)
+                except OSError:
+                    pass
 
     async def _real(self, repo: str, revision: str, e: dict) -> None:
         """huggingface_hub snapshot at the pinned revision (resumable), progress from the bytes on disk, then a
@@ -177,6 +193,7 @@ class Downloads:
             have = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and ".cache" not in f.parts)
             self._set(repo, revision, "downloading", min(0.99, have / total))
         await job
+        self._archive_licences(repo, revision, target)
         self._set(repo, revision, "verifying", 0.99)
         bad = await asyncio.to_thread(self._verify, target, files)
         if bad:
@@ -191,7 +208,13 @@ class Downloads:
             if not want:
                 continue
             h = hashlib.sha256()
-            with open(target / f.rfilename, "rb") as fh:
+            fp = target / f.rfilename
+            with open(fp, "rb") as fh:
+                if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                    try:
+                        os.posix_fadvise(fh.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+                    except OSError:
+                        pass
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
                     h.update(chunk)
             if h.hexdigest() != want:

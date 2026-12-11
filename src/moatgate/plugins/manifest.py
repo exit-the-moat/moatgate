@@ -110,6 +110,14 @@ class Licence(_M):
     attribution: str | None = None
     ai_disclosure: bool = False
 
+    @property
+    def hosted_service(self) -> str:
+        if any("hosted" in r.lower() for r in self.restrictions):
+            return "notice"
+        if self.osi or self.spdx.startswith(("Apache-", "MIT", "BSD-", "MPL-")):
+            return "open"
+        return "review"
+
 
 class Requires(_M):
     plugin_api: int = 1

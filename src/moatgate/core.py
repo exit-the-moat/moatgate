@@ -39,6 +39,12 @@ class Core:
         from .store.updater import Updater
         self.store = PluginStore(settings, db, self.registry, self.supervisor, self)
         self.updater = Updater(self)
+        from .control.storage import StorageManager
+        from .control.telemetry import TelemetrySampler
+        from .store.builder import PluginBuilder
+        self.storage = StorageManager(self)
+        self.builder = PluginBuilder(self)
+        self.telemetry = TelemetrySampler(self)
 
     def inventory(self) -> Inventory:
         if self._inventory is None:
@@ -64,9 +70,11 @@ class Core:
         import asyncio
         asyncio.get_running_loop().run_in_executor(None, self.store.refresh)  # verify the index in the background
         await self.updater.start()
+        self.telemetry.start()
 
     async def shutdown(self) -> None:
         """SIGTERM handling like a plan switch: drain, stop every runner cleanly, then exit (plan section 7c)."""
+        self.telemetry.shutdown()
         await self.controller.stop_all("shutdown")
         await self.jobs.shutdown()
         await self.downloads.shutdown()

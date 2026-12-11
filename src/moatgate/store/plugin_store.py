@@ -150,8 +150,8 @@ class PluginStore:
         build_sh = dest / "build" / "build.sh"
         changelog = dest / "CHANGELOG.md"
         if m.build.kind in ("runtime", "compile"):
-            notes.append(f"build kind '{m.build.kind}': building is not implemented yet"
-                         + (" (skipped in fake mode)" if self.s.fake else " (install will refuse)"))
+            notes.append(f"build kind '{m.build.kind}': runs build/build.sh on install"
+                         + (" [simulated in fake mode]" if self.s.fake else ""))
         return {
             "id": pid, "version": rel["version"], "trust": e.get("trust", "community"),
             "third_party_index": e.get("_third_party", False), "repo": e.get("repo"), "commit": f.commit,
@@ -175,8 +175,6 @@ class PluginStore:
         if not (dest / "moatgate.yaml").is_file():
             await self.review(pid, ver)
         m = load_manifest(dest / "moatgate.yaml")
-        if m.build.kind in ("runtime", "compile") and not self.s.fake:
-            raise APIError(501, "api_error", f"build kind '{m.build.kind}' is not implemented yet (phase 1a/2)")
         if self.core.controller.busy:
             raise APIError(409, "invalid_request_error", "a plan switch is running; install after it")
         final = self.s.plugins_dir / pid / ver
@@ -184,16 +182,38 @@ class PluginStore:
             shutil.rmtree(final)
         final.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(dest), str(final))
+        build_res = None
+        if m.build.kind in ("runtime", "compile"):
+            build_res = await self.core.builder.build(pid, ver, m, final, principal)
+            if not build_res["ok"]:
+                raise APIError(500, "api_error",
+                               f"plugin build failed: {build_res.get('error')} (log: {build_res.get('log_path')})")
         from .fetch import tree_hash_dir
         self.db.execute("INSERT OR REPLACE INTO plugin_installs(id,version,source,trust,commit_sha,tree_sha256,"
                         "installed,approved_by) VALUES(?,?,?,?,?,?,?,?)",
                         (pid, ver, e.get("repo", ""), e.get("trust", "community"), rel.get("commit"),
                          tree_hash_dir(final), time.time(), principal))
+        # Record licence notice state (preserve existing operator acceptance/only_me on upgrades of the same policy).
+        existing_notice = self.db.one("SELECT only_me,operator_terms_accepted FROM licence_notices WHERE plugin_id=?",
+                                      (pid,))
+        only_me = existing_notice["only_me"] if existing_notice else 1
+        terms_ok = existing_notice["operator_terms_accepted"] if existing_notice else 0
+        self.db.execute(
+            "INSERT OR REPLACE INTO licence_notices(plugin_id,version,licence_name,hosted_service,osi,"
+            "attribution,ai_disclosure,only_me,operator_terms_accepted,notice_path,reviewed_by,reviewed_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pid, ver, m.licence.spdx, m.licence.hosted_service, int(bool(m.licence.osi)),
+             int(bool(m.licence.attribution)), int(bool(m.licence.ai_disclosure)), only_me, terms_ok,
+             str(final / "LICENCE") if (final / "LICENCE").is_file() else "", principal, time.time()),
+        )
         self.db.event("plugin.install", {"id": pid, "version": ver, "trust": e.get("trust")}, principal)
         test = await self.selftest(pid, ver, m, final)
         if test["ok"]:
             self.activate(pid, ver)
-        return {"id": pid, "version": ver, "selftest": test, "active": test["ok"]}
+        out = {"id": pid, "version": ver, "selftest": test, "active": test["ok"]}
+        if build_res:
+            out["build"] = build_res
+        return out
 
     def activate(self, pid: str, ver: str) -> None:
         self.db.execute("INSERT INTO plugin_active(id,version) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
@@ -224,6 +244,63 @@ class PluginStore:
                "log_tail": list(inst.tail)[-20:]}
         self.selftests[f"{pid}@{ver}"] = out
         self.db.event("plugin.selftest", {"id": pid, "version": ver, "ok": ok})
+        return out
+
+    async def run_smoke(self, pid: str, principal: str = "admin") -> dict:
+        """Run on-demand smoke checks: fake runner check + plugin tests/fake (and tests/smoke on real cards)."""
+        p = self.reg.get(pid)
+        if not p:
+            raise APIError(404, "not_found_error", f"plugin '{pid}' is not installed")
+        if self.core.controller.busy:
+            raise APIError(409, "invalid_request_error", "a plan switch is running; run smoke test after it")
+        import sys
+        steps: list[dict] = []
+        overall_ok = True
+
+        # 1. Control-plane fake runner handshake test if fake supported
+        if p.manifest.fake:
+            st = await self.selftest(pid, p.manifest.version, p.manifest, p.path)
+            steps.append({"name": "runner_selftest", **st})
+            if not st["ok"]:
+                overall_ok = False
+
+        # 2. Plugin pytest suite: tests/fake always; tests/smoke on real hardware if present
+        suites = ["tests/fake"]
+        if not self.s.fake:
+            suites.append("tests/smoke")
+        for suite in suites:
+            target_dir = p.path / suite
+            if not target_dir.is_dir():
+                continue
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable, "-m", "pytest", "-q", str(suite),
+                cwd=str(p.path),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            try:
+                stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+                rc = proc.returncode
+                text = stdout_b.decode("utf-8", errors="replace")
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                rc = -1
+                text = f"{suite} timed out after 120s"
+            step_ok = rc == 0
+            if not step_ok:
+                overall_ok = False
+            steps.append({"name": suite, "ok": step_ok, "returncode": rc,
+                          "log_tail": text.splitlines()[-25:]})
+
+        out = {
+            "id": pid,
+            "version": p.manifest.version,
+            "ok": overall_ok,
+            "steps": steps,
+            "detail": f"{sum(1 for s in steps if s['ok'])}/{len(steps)} checks passed",
+        }
+        self.db.event("plugin.smoke", {"id": pid, "version": p.manifest.version, "ok": overall_ok}, principal)
         return out
 
     def in_plan(self, pid: str) -> bool:

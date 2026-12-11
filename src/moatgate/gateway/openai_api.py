@@ -83,9 +83,10 @@ def cap_tokens(body: dict, t: Target, field: str = "max_tokens") -> None:
 async def chat_completions(request: Request, p: Principal = Depends(get_principal)):
     body = await json_body(request)
     model = require(body, "model", str)
-    require(body, "messages", list)
+    msgs = require(body, "messages", list)
     g = gw(request)
-    t = await g.resolve(model, p, "chat", "POST /v1/chat/completions")
+    prefix_key = Gateway.prefix_hash(msgs)
+    t = await g.resolve(model, p, "chat", "POST /v1/chat/completions", prefix_key=prefix_key)
     warnings: list[str] = []
     apply_sampling(body, t, model_settings(g.core.db, t.name)["sampling_policy_openai"], warnings)
     if "max_completion_tokens" in body and "max_tokens" not in body:
@@ -132,6 +133,8 @@ async def chat_completions(request: Request, p: Principal = Depends(get_principa
         meta: dict[str, Any] = {}
         try:
             async for line in resp.aiter_lines():
+                if await request.is_disconnected():
+                    break
                 if not line.startswith("data: "):
                     continue
                 payload = line[6:]
@@ -279,16 +282,48 @@ async def transcriptions(request: Request, p: Principal = Depends(get_principal)
 
 
 # ---------------------------------------------------------------------------------------------------- images
-def _save_image_outputs(data: dict, g: Gateway, base: str, fmt: str) -> dict:
-    if fmt == "url":
-        out = g.core.settings.outputs_dir / "images"
-        out.mkdir(parents=True, exist_ok=True)
-        for d in data.get("data", []):
-            b = d.pop("b64_json", None)
-            if b:
-                name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.png"
-                (out / name).write_bytes(base64.b64decode(b))
-                d["url"] = f"{base}/outputs/images/{name}"
+def _save_image_outputs(data: dict, g: Gateway, base: str, fmt: str, *, model: str = "", prompt: str = "",
+                        plugin_id: str = "", seed: Any = None, principal: str | None = None,
+                        kind: str = "image") -> dict:
+    from .provenance import apply_provenance, embed_png_provenance, record_output
+    out = g.core.settings.outputs_dir / "images"
+    out.mkdir(parents=True, exist_ok=True)
+    for idx, d in enumerate(data.get("data", [])):
+        b = d.get("b64_json")
+        if not b:
+            continue
+        raw = base64.b64decode(b)
+        meta = {
+            "ai_generated": True,
+            "model": model,
+            "plugin": plugin_id,
+            "kind": kind,
+            "prompt": d.get("revised_prompt") or prompt,
+            "seed": seed,
+            "index": idx,
+            "created": time.time(),
+        }
+        stamped = embed_png_provenance(raw, meta)
+        if fmt == "url":
+            d.pop("b64_json", None)
+            out_id = f"img_{uuid.uuid4().hex[:12]}"
+            name = f"{time.strftime('%Y%m%d-%H%M%S')}-{out_id}.png"
+            out_path = out / name
+            apply_provenance(out_path, raw, "image/png", meta)
+            record_output(
+                g.core.db,
+                out_id=out_id,
+                kind=kind,
+                model=model,
+                prompt=str(meta["prompt"]),
+                path=out_path,
+                mime="image/png",
+                metadata=meta,
+                principal=principal,
+            )
+            d["url"] = f"{base}/outputs/images/{name}"
+        else:
+            d["b64_json"] = base64.b64encode(stamped).decode("ascii")
     return data
 
 
@@ -305,7 +340,11 @@ async def images(request: Request, p: Principal = Depends(get_principal)):
     if resp.status_code >= 400:
         raise g.runner_error(resp)
     base = str(request.base_url).rstrip("/")
-    return JSONResponse(_save_image_outputs(resp.json(), g, base, fmt))
+    extra = body.get("extra") or {}
+    return JSONResponse(_save_image_outputs(
+        resp.json(), g, base, fmt, model=t.name, prompt=body.get("prompt", ""),
+        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.name, kind="image",
+    ))
 
 
 async def image_edits(request: Request, p: Principal = Depends(get_principal)):
@@ -348,7 +387,11 @@ async def image_edits(request: Request, p: Principal = Depends(get_principal)):
     if resp.status_code >= 400:
         raise g.runner_error(resp)
     base = str(request.base_url).rstrip("/")
-    return JSONResponse(_save_image_outputs(resp.json(), g, base, fmt))
+    extra = body.get("extra") or {}
+    return JSONResponse(_save_image_outputs(
+        resp.json(), g, base, fmt, model=t.name, prompt=body.get("prompt", ""),
+        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.name, kind="image_edit",
+    ))
 
 
 # ---------------------------------------------------------------------------------------------------- video & music jobs

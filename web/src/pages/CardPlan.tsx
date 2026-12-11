@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, Assignment, Inventory, MODALITY_LABEL, Plan, PluginInfo, StateInfo, Validation } from "../api";
+import { api, Assignment, Inventory, MODALITY_LABEL, Plan, PluginInfo, StateInfo, SuggestedPreset, Validation } from "../api";
 import { go, usePoll } from "../App";
 
 function keyOf(a: Assignment) {
@@ -64,7 +64,10 @@ function sameAssignments(a: Assignment[], b: Assignment[]) {
 export default function CardPlan({ state, reload }: { state: StateInfo; reload: () => void }) {
   const inv = state.inventory;
   const plugins = state.plugins;
+  const [leaveOneFree, setLeaveOneFree] = useState<boolean>(false);
   const presets = usePoll<{ data: Plan[] }>("/api/plans", 0);
+  const suggested = usePoll<{ data: SuggestedPreset[] }>(`/api/plans/suggested?reserve_free=${leaveOneFree ? 1 : 0}`, 8000);
+  const tel = usePoll<{ cards: { index: number; temp_c: number | null; power_w: number | null; busy: boolean }[]; prefix_routing?: { hits: number; misses: number; hit_rate: number } }>("/api/telemetry", 4000);
   const models = usePoll<{ names: { plugin: string; weights_ready: boolean }[] }>("/api/models", 5000);
   const [draft, setDraft] = useState<Plan>(() => state.current_plan ?? state.last_plan ?? { name: "unsaved plan", assignments: [] });
   const [presetId, setPresetId] = useState<string | null>(draft.id ?? null);
@@ -172,6 +175,38 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     await api(`/api/plans/${presetId}`, { method: "DELETE" });
     setPresetId(null);
     presets.reload();
+  }
+
+  async function toggleCardDisabled(cardIdx: number) {
+    setMsg(null);
+    const curDisabled = new Set(inv.cards.filter((c) => !c.enabled).map((c) => c.index));
+    if (curDisabled.has(cardIdx)) curDisabled.delete(cardIdx);
+    else curDisabled.add(cardIdx);
+    try {
+      await api("/api/inventory/override", { method: "PUT", body: { disabled: [...curDisabled].sort((a, b) => a - b) } });
+      reload();
+      suggested.reload();
+    } catch (e) {
+      setMsg((e as Error).message);
+    }
+  }
+
+  function fillCopies() {
+    setMsg(null);
+    const targetPlugin =
+      (selected ? pluginById[selected] : undefined) ??
+      plugins.find((p) => p.topologies.some((t) => t.cards === 1));
+    if (!targetPlugin) return setMsg("No 1-card plugin installed to fill copies.");
+    const t1 = targetPlugin.topologies.find((t) => t.cards === 1);
+    if (!t1) return setMsg(`${targetPlugin.display_name} has no 1-card topology; pick a 1-card workload first.`);
+    const enabled = inv.cards.filter((c) => c.enabled).map((c) => c.index);
+    const usable = leaveOneFree && enabled.length >= 2 ? enabled.slice(0, -1) : enabled;
+    if (!usable.length) return setMsg("No enabled card slots available.");
+    setDraft({
+      name: `${targetPlugin.display_name} (${usable.length}x${leaveOneFree && enabled.length >= 2 ? ", 1 free" : ""})`,
+      assignments: usable.map((c) => ({ plugin: targetPlugin.id, topology: t1.name, cards: [c] })),
+    });
+    setPresetId(null);
   }
 
   const instanceFor = (a: Assignment) => state.instances.find((i) => i.key === keyOf(a));
@@ -306,7 +341,44 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
         >
           + New
         </button>
+        <label className="chip" style={{ gap: 6, cursor: "pointer" }} title="Keep the last enabled card unassigned for dev, testing, or load-on-demand">
+          <input
+            type="checkbox"
+            checked={leaveOneFree}
+            onChange={(e) => setLeaveOneFree(e.target.checked)}
+          />
+          <span>Leave 1 card free</span>
+        </label>
+        <button className="chip" onClick={fillCopies} title="Fill available cards with copies of the selected 1-card workload">
+          Fill copies
+        </button>
       </section>
+
+      {(suggested.data?.data ?? []).length > 0 && (
+        <section aria-label="Suggested presets" className="row">
+          <span className="small muted">Suggested</span>
+          {suggested.data!.data.map((sp) => (
+            <button
+              key={sp.id}
+              className="chip"
+              title={sp.description}
+              onClick={() => {
+                setDraft({ name: sp.name, assignments: sp.assignments });
+                setPresetId(null);
+              }}
+            >
+              {sp.name}
+              {!sp.weights_ok && <span className="tiny amber" style={{ marginLeft: 6 }}>needs weights</span>}
+            </button>
+          ))}
+        </section>
+      )}
+
+      {tel.data?.prefix_routing && (tel.data.prefix_routing.hits + tel.data.prefix_routing.misses > 0) && (
+        <div className="note info">
+          Prefix routing cache affinity: {tel.data.prefix_routing.hits} hits / {tel.data.prefix_routing.misses} misses ({Math.round(tel.data.prefix_routing.hit_rate * 100)}% sticky)
+        </div>
+      )}
 
       <div className="split">
         <section aria-label="Cards" className="wide col" style={{ gap: 14 }}>
@@ -315,15 +387,28 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
           ) : (
             <>
               <div className="cards-head" style={{ gridTemplateColumns: cols }}>
-                {inv.cards.map((c) => (
-                  <div key={c.index} className="card-head">
-                    <strong>Card {c.index}</strong>
-                    <span>
-                      {c.board} · {c.pcie} · {c.temp_c != null ? `${c.temp_c} °C` : "temp n/a"}
-                    </span>
-                    <span>{linkText(inv, c.index)}</span>
-                  </div>
-                ))}
+                {inv.cards.map((c) => {
+                  const tCard = tel.data?.cards.find((x) => x.index === c.index);
+                  return (
+                    <div key={c.index} className="card-head" style={{ opacity: c.enabled ? 1 : 0.65 }}>
+                      <div className="row" style={{ justifyContent: "space-between", width: "100%" }}>
+                        <strong>Card {c.index}{!c.enabled ? " (kept free)" : ""}</strong>
+                        <button
+                          className="btn btn-small"
+                          onClick={() => toggleCardDisabled(c.index)}
+                          title={c.enabled ? "Hard-exclude this card so Moatgate never opens or loads onto it" : "Allow Moatgate to schedule onto this card"}
+                        >
+                          {c.enabled ? "Keep free" : "Re-enable"}
+                        </button>
+                      </div>
+                      <span>
+                        {c.board} · {c.pcie} · {(tCard?.temp_c ?? c.temp_c) != null ? `${tCard?.temp_c ?? c.temp_c} °C` : "temp n/a"}
+                        {tCard?.power_w != null ? ` · ${tCard.power_w} W` : ""}
+                      </span>
+                      <span>{linkText(inv, c.index)}</span>
+                    </div>
+                  );
+                })}
               </div>
               <div className="cards-grid" style={{ gridTemplateColumns: cols }}>
                 {slots}

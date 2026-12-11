@@ -129,6 +129,14 @@ def build_chat(r: Runner, model_names: list[str]) -> None:
         if not r.ready.is_set():
             return JSONResponse({"error": {"message": "not ready", "type": "server_error"}}, status_code=503)
         text, thinking = reply_for(body)
+        stops = body.get("stop")
+        if isinstance(stops, str):
+            stops = [stops]
+        if isinstance(stops, list):
+            for st in stops:
+                if st and st in text:
+                    text = text.split(st, 1)[0]
+                    break
         max_tokens = body.get("max_tokens") or body.get("max_completion_tokens") or 4096
         words = WORD_RE.findall(text)
         finish = "stop"
@@ -159,9 +167,13 @@ def build_chat(r: Runner, model_names: list[str]) -> None:
             yield chunk({"role": "assistant", "content": ""})
             if thinking:
                 for w in WORD_RE.findall(thinking):
+                    if await request.is_disconnected():
+                        return
                     yield chunk({"reasoning_content": w})
                     await asyncio.sleep(delay)
             for w in words:
+                if await request.is_disconnected():
+                    return
                 yield chunk({"content": w})
                 await asyncio.sleep(delay)
             yield chunk({}, finish)
@@ -338,10 +350,18 @@ def build_video(r: Runner, sizes: list[str]) -> None:
         seed = int(extra.get("seed", body.get("seed", 0)) or 0)
         task = str(body.get("task") or body.get("mode") or "t2v")
         prompt = body.get("prompt") or f"fake {task} clip"
-        await asyncio.sleep(0.6 * speed())
+        job_id = str(body.get("_job_id") or request.headers.get("x-moatgate-job-id") or uuid.uuid4().hex[:12])
+        r.job_start(job_id, 4, f"encoding {task} clip")
+        for step, label in ((1, "preparing latent frames"), (2, "denoising stage 1/2"),
+                            (3, "denoising stage 2/2"), (4, "muxing clip")):
+            if r.job_cancelled(job_id):
+                return JSONResponse({"error": {"message": "cancelled by user", "type": "cancelled"}}, status_code=499)
+            r.job_step(job_id, step, 4, label)
+            await asyncio.sleep(0.15 * speed())
         dur = round(frames / max(1, fps), 2)
         clip_bytes, mime = await asyncio.to_thread(_minimal_mp4_bytes, w, h, dur, fps)
         poster = placeholder_png(w // 4, h // 4, f"[{task}] {prompt}", seed)
+        r.job_done(job_id)
         r.metrics["videos"] = r.metrics.get("videos", 0) + 1
         return {
             "b64_data": base64.b64encode(clip_bytes).decode(),
@@ -391,8 +411,16 @@ def build_music(r: Runner) -> None:
         extra = body.get("extra") or {}
         seed = int(extra.get("seed", body.get("seed", 0)) or 0)
         req_dur = float(body.get("duration_s") or body.get("length_s") or 6.0)
-        await asyncio.sleep(0.5 * speed())
+        job_id = str(body.get("_job_id") or request.headers.get("x-moatgate-job-id") or uuid.uuid4().hex[:12])
+        r.job_start(job_id, 4, "composing music")
+        for step, label in ((1, "planning harmonic structure"), (2, "synthesizing stems"),
+                            (3, "mixing stereo tracks"), (4, "mastering WAV")):
+            if r.job_cancelled(job_id):
+                return JSONResponse({"error": {"message": "cancelled by user", "type": "cancelled"}}, status_code=499)
+            r.job_step(job_id, step, 4, label)
+            await asyncio.sleep(0.125 * speed())
         wav = music_wav(min(req_dur, 8.0), rate=32000, seed=seed)
+        r.job_done(job_id)
         r.metrics["songs"] = r.metrics.get("songs", 0) + 1
         return {
             "b64_data": base64.b64encode(wav).decode(),

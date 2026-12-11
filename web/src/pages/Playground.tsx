@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, apiRaw, fmtTime, JobInfo, sseLines, StateInfo } from "../api";
+import { api, apiRaw, ConversationSummary, fmtTime, JobInfo, sseLines, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 type Tab = "chat" | "speak" | "transcribe" | "image" | "video" | "music";
@@ -80,6 +80,8 @@ function Chat({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "chat");
   const [model, setModel] = useState(models[0]?.name ?? "");
   useAutoModel(models, model, setModel);
+  const convs = usePoll<{ data: ConversationSummary[] }>("/api/conversations?limit=50", 0);
+  const [convId, setConvId] = useState<string | null>(null);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [system, setSystem] = useState("You are a helpful coding assistant.");
@@ -138,12 +140,43 @@ function Chat({ state }: { state: StateInfo }) {
         }
       }
       const end = performance.now();
-      setMsgs([...history, { role: "assistant", content, thinking: think, stats: { ttft: (first - t0) / 1000, tokens, seconds: (end - (first || end)) / 1000, prompt } }]);
+      const finalMsgs: Msg[] = [...history, { role: "assistant", content, thinking: think, stats: { ttft: (first - t0) / 1000, tokens, seconds: (end - (first || end)) / 1000, prompt } }];
+      setMsgs(finalMsgs);
+      saveConv(finalMsgs);
     } catch (e) {
       if ((e as Error).name !== "AbortError") setErr((e as Error).message);
       setMsgs([...history, { role: "assistant", content: content || "(no answer)", thinking: think }]);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function saveConv(nextMsgs: Msg[]) {
+    if (!nextMsgs.length) return;
+    const firstUser = nextMsgs.find((m) => m.role === "user")?.content ?? "Chat";
+    const title = firstUser.slice(0, 60) || "Chat";
+    try {
+      if (convId) {
+        await api(`/api/conversations/${convId}`, { method: "PUT", body: { title, model, system_prompt: system, messages: nextMsgs } });
+      } else {
+        const created = await api<{ id: string }>("/api/conversations", { body: { title, model, system_prompt: system, messages: nextMsgs } });
+        setConvId(created.id);
+      }
+      convs.reload();
+    } catch {
+      // ignore non-critical persistence errors
+    }
+  }
+
+  async function loadConv(id: string) {
+    try {
+      const c = await api<{ id: string; model: string; system_prompt: string; messages: Msg[] }>(`/api/conversations/${id}`);
+      setConvId(c.id);
+      if (c.model) setModel(c.model);
+      if (c.system_prompt) setSystem(c.system_prompt);
+      setMsgs(c.messages ?? []);
+    } catch (e) {
+      setErr((e as Error).message);
     }
   }
 
@@ -271,7 +304,34 @@ function Chat({ state }: { state: StateInfo }) {
             System prompt
             <textarea rows={3} value={system} onChange={(e) => setSystem(e.target.value)} />
           </label>
-          <button className="btn btn-small" onClick={() => setMsgs([])}>Clear conversation</button>
+          <button className="btn btn-small" onClick={() => { setMsgs([]); setConvId(null); }}>New chat</button>
+        </div>
+        <div className="panel">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <h2>Conversations</h2>
+            <button className="btn btn-small" onClick={() => { setMsgs([]); setConvId(null); }}>+ New</button>
+          </div>
+          <div className="col" style={{ gap: 6, maxHeight: 220, overflowY: "auto" }}>
+            {(convs.data?.data ?? []).map((c) => (
+              <div key={c.id} className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
+                <button
+                  className={`btn btn-small grow ${convId === c.id ? "btn-primary" : ""}`}
+                  style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  onClick={() => loadConv(c.id)}
+                  title={`${c.title} (${c.message_count} msgs)`}
+                >
+                  {c.title}
+                </button>
+                <button
+                  className="btn btn-small btn-danger"
+                  onClick={() => api(`/api/conversations/${c.id}`, { method: "DELETE" }).then(() => { if (convId === c.id) { setConvId(null); setMsgs([]); } convs.reload(); })}
+                >
+                  ×
+                </button>
+              </div>
+            ))}
+            {(convs.data?.data ?? []).length === 0 && <span className="tiny muted">Chats are saved automatically.</span>}
+          </div>
         </div>
         <div className="panel">
           <h2>Last answer</h2>
@@ -622,7 +682,10 @@ function VideoGen({ state }: { state: StateInfo }) {
                 </div>
               </div>
               {(j.status === "queued" || j.status === "running") && (
-                <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+                <div className="col" style={{ gap: 4 }}>
+                  <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+                  {j.detail && <span className="tiny muted">{j.detail} ({Math.round(j.progress * 100)}%)</span>}
+                </div>
               )}
               {j.error && <div className="note error">{j.error}</div>}
               {j.result && (
@@ -727,7 +790,10 @@ function MusicGen({ state }: { state: StateInfo }) {
                 </div>
               </div>
               {(j.status === "queued" || j.status === "running") && (
-                <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+                <div className="col" style={{ gap: 4 }}>
+                  <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+                  {j.detail && <span className="tiny muted">{j.detail} ({Math.round(j.progress * 100)}%)</span>}
+                </div>
               )}
               {j.error && <div className="note error">{j.error}</div>}
               {j.result && (

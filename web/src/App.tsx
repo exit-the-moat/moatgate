@@ -8,6 +8,8 @@ import ApiKeys from "./pages/ApiKeys";
 import Plugins from "./pages/Plugins";
 import Logs from "./pages/Logs";
 import Settings from "./pages/Settings";
+import Outputs from "./pages/Outputs";
+import System from "./pages/System";
 
 /** Poll a JSON endpoint; `reload()` refreshes now. */
 export function usePoll<T>(path: string | null, ms = 3000): { data: T | null; error: string | null; reload: () => void } {
@@ -54,14 +56,17 @@ export function go(path: string) {
 const NAV = [
   ["plan", "Card plan"],
   ["playground", "Playground"],
+  ["outputs", "Outputs"],
   ["models", "Models & downloads"],
   ["api", "API, keys & access"],
   ["plugins", "Plugins & updates"],
+  ["system", "System"],
   ["logs", "Logs"],
   ["settings", "Settings"],
 ];
 
 function Login({ onDone }: { onDone: () => void }) {
+  const [username, setUsername] = useState("admin");
   const [pw, setPw] = useState("");
   const [err, setErr] = useState<string | null>(null);
   return (
@@ -71,7 +76,7 @@ function Login({ onDone }: { onDone: () => void }) {
         onSubmit={async (e) => {
           e.preventDefault();
           try {
-            await api("/api/auth/login", { body: { password: pw } });
+            await api("/api/auth/login", { body: { username: username.trim() || "admin", password: pw } });
             onDone();
           } catch (ex) {
             setErr((ex as Error).message);
@@ -86,12 +91,16 @@ function Login({ onDone }: { onDone: () => void }) {
           </div>
         </div>
         <label className="field">
-          Admin password
+          Username
+          <input type="text" value={username} onChange={(e) => setUsername(e.target.value)} autoComplete="username" />
+        </label>
+        <label className="field">
+          Password
           <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
         </label>
         {err && <div className="note error">{err}</div>}
         <button className="btn btn-primary" type="submit">Sign in</button>
-        <p className="tiny muted">The password was printed once to the container log at first start.</p>
+        <p className="tiny muted">Default user is admin (password printed once to container log at first start).</p>
       </form>
     </div>
   );
@@ -99,12 +108,15 @@ function Login({ onDone }: { onDone: () => void }) {
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
+  const [me, setMe] = useState<{ name: string; role: string } | null>(null);
   const [page, args] = useHashRoute();
   const state = usePoll<StateInfo>(authed ? "/api/state" : null, 2500);
 
   useEffect(() => {
-    api("/api/auth/me").then(() => setAuthed(true)).catch((e: ApiError) => setAuthed(e.status === 401 ? false : null));
-  }, []);
+    api<{ name: string; role: string }>("/api/auth/me")
+      .then((u) => { setMe({ name: u.name, role: u.role || "admin" }); setAuthed(true); })
+      .catch((e: ApiError) => setAuthed(e.status === 401 ? false : null));
+  }, [authed]);
   useEffect(() => {
     if (state.error && state.error.includes("missing API key")) setAuthed(false);
   }, [state.error]);
@@ -130,7 +142,7 @@ export default function App() {
           </a>
         ))}
         <div className="host-box">
-          <strong>Host</strong>
+          <strong>Host {me ? `· ${me.name} (${me.role})` : ""}</strong>
           {inv ? (
             <>
               <span>{inv.host_cpu_threads} CPU threads · {inv.host_ram_gb} GB RAM</span>
@@ -147,8 +159,10 @@ export default function App() {
         {page === "switch" && <Switching id={args[0]} />}
         {state.data && page === "models" && <Models state={state.data} />}
         {state.data && page === "playground" && <Playground state={state.data} />}
+        {state.data && page === "outputs" && <Outputs />}
         {state.data && page === "api" && <ApiKeys state={state.data} />}
         {state.data && page === "plugins" && <Plugins state={state.data} reloadState={state.reload} />}
+        {state.data && page === "system" && <System state={state.data} />}
         {state.data && page === "logs" && <Logs state={state.data} />}
         {state.data && page === "settings" && <Settings state={state.data} onLogout={() => setAuthed(false)} />}
       </main>

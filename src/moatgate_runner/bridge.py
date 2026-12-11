@@ -1,0 +1,294 @@
+"""Real-card adapter bridges for Tenstorrent Blackhole plugins.
+
+Two reusable bridge patterns:
+- ``HttpBridgeAdapter``: Launches an upstream command (e.g. ``serve.sh``, ``vllm serve``, ``df_server.py``,
+  ``tts-server``) on a private loopback port, waits for its health endpoint, proxies HTTP/SSE requests from
+  ``moatgate_runner.Runner``, and terminates cleanly with close hooks on shutdown.
+- ``CliJobAdapter``: Wraps a persistent or per-request image/video/music inference script or Python command,
+  managing warmup, progress reporting (``MOATGATE_PROGRESS <step>/<total> <detail>`` stdout markers),
+  cancellation on ``POST /jobs/{id}/cancel``, and returning base64 PNG/MP4/WAV payloads.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+import os
+import shlex
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable
+
+import httpx
+from fastapi import Request
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from . import Runner, env_cards
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _tt_env(cards: list[int] | None = None, extra: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ)
+    c = cards if cards is not None else env_cards()
+    if c:
+        joined = ",".join(str(x) for x in c)
+        env.setdefault("MOATGATE_CARDS", joined)
+        env.setdefault("TT_VISIBLE_DEVICES", joined)
+        env.setdefault("MESH_DEVICE", f"N{len(c)}" if len(c) > 1 else "N1")
+    if extra:
+        env.update(extra)
+    return env
+
+
+def _resolve_command(cmd_env_var: str, default_candidates: list[Path | str],
+                     backend_host: str = "127.0.0.1", backend_port: int = 0) -> list[str] | None:
+    """Resolve an upstream serve/inference command from env var or known local script candidates."""
+    raw = os.environ.get(cmd_env_var, "").strip()
+    if raw:
+        return [tok.replace("{host}", backend_host).replace("{port}", str(backend_port))
+                for tok in shlex.split(raw)]
+    for cand in default_candidates:
+        p = Path(cand)
+        if p.is_file():
+            if p.suffix == ".sh":
+                bash = shutil.which("bash") or "/bin/bash"
+                return [bash, str(p)]
+            if p.suffix == ".py":
+                return [sys.executable, str(p)]
+            return [str(p)]
+    return None
+
+
+class HttpBridgeAdapter:
+    """Bridges ``Runner`` HTTP/SSE routes to a managed upstream server subprocess."""
+
+    def __init__(self, runner: Runner, *, cmd_env_var: str, script_candidates: list[Path | str] | None = None,
+                 health_paths: tuple[str, ...] = ("/health", "/v1/models"),
+                 routes: tuple[str, ...] = ("/v1/chat/completions", "/v1/completions", "/tokenize",
+                                            "/v1/audio/speech", "/v1/images/generations"),
+                 startup_timeout_s: float = 1800.0):
+        self.runner = runner
+        self.cmd_env_var = cmd_env_var
+        self.script_candidates = list(script_candidates or [])
+        self.health_paths = health_paths
+        self.routes = routes
+        self.startup_timeout_s = startup_timeout_s
+        self.backend_port = _free_port()
+        self.backend_url = f"http://127.0.0.1:{self.backend_port}"
+        self.proc: subprocess.Popen | None = None
+        self._client = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=None, write=120.0, pool=None))
+        self._stop_requested = False
+
+        self._mount_routes()
+        self.runner.on_close(self.stop_backend)
+
+    def _mount_routes(self) -> None:
+        for route in self.routes:
+            self._register_proxy(route)
+
+    def _register_proxy(self, route: str) -> None:
+        @self.runner.app.post(route)
+        async def _proxy(request: Request, _route: str = route):
+            if not self.runner.ready.is_set():
+                return JSONResponse({"error": {"message": "backend loading", "type": "server_error"}}, status_code=503)
+            raw_body = await request.body()
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() not in ("host", "content-length", "connection")}
+            stream_mode = False
+            if "json" in headers.get("content-type", "").lower() and raw_body:
+                try:
+                    parsed = json.loads(raw_body)
+                    stream_mode = bool(parsed.get("stream"))
+                except ValueError:
+                    pass
+            req = self._client.build_request("POST", self.backend_url + _route, content=raw_body, headers=headers)
+            resp = await self._client.send(req, stream=True)
+            ct = resp.headers.get("content-type", "application/json")
+            if stream_mode or "event-stream" in ct or "audio/" in ct or "octet-stream" in ct:
+                async def _gen():
+                    try:
+                        async for chunk in resp.aiter_raw():
+                            if await request.is_disconnected():
+                                break
+                            yield chunk
+                    finally:
+                        await resp.aclose()
+
+                return StreamingResponse(_gen(), status_code=resp.status_code, media_type=ct)
+            body = await resp.aread()
+            await resp.aclose()
+            return Response(content=body, status_code=resp.status_code, media_type=ct)
+
+    def load(self, r: Runner) -> None:
+        cmd = _resolve_command(self.cmd_env_var, self.script_candidates, "127.0.0.1", self.backend_port)
+        if not cmd:
+            msg = (f"No backend configured for {r.name}: set {self.cmd_env_var} or place serve script at "
+                   f"{', '.join(str(x) for x in self.script_candidates) or 'adapter runtime'}")
+            r.fail(msg)
+            raise RuntimeError(msg)
+
+        env = _tt_env()
+        env.update({
+            "HOST": "127.0.0.1",
+            "PORT": str(self.backend_port),
+            "MOATGATE_BACKEND_PORT": str(self.backend_port),
+        })
+        r.phase("opening", 0.05, f"launching backend on port {self.backend_port}")
+        self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def _pump_logs():
+            assert self.proc and self.proc.stdout
+            for line in self.proc.stdout:
+                txt = line.rstrip()
+                if txt:
+                    r.log(txt)
+
+        threading.Thread(target=_pump_logs, daemon=True).start()
+
+        deadline = time.monotonic() + self.startup_timeout_s
+        r.phase("loading", 0.25, "waiting for upstream server health")
+        with httpx.Client(timeout=2.0) as hc:
+            while time.monotonic() < deadline and not self._stop_requested:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(f"upstream backend exited early with code {self.proc.returncode}")
+                for hp in self.health_paths:
+                    try:
+                        res = hc.get(self.backend_url + hp)
+                        if res.status_code < 400:
+                            r.phase("warmup", 0.9, "upstream backend healthy")
+                            return
+                    except Exception:  # noqa: BLE001
+                        pass
+                time.sleep(0.5)
+        raise RuntimeError(f"upstream backend timed out after {self.startup_timeout_s}s")
+
+    def stop_backend(self) -> None:
+        self._stop_requested = True
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+
+
+class CliJobAdapter:
+    """Bridges image/edit/video/music endpoints to a real CLI harness or Python worker."""
+
+    def __init__(self, runner: Runner, *, modality: str, cmd_env_var: str,
+                 script_candidates: list[Path | str] | None = None,
+                 default_out_ext: str = "png", default_mime: str = "image/png",
+                 warmup_fn: Callable[[], None] | None = None):
+        self.runner = runner
+        self.modality = modality
+        self.cmd_env_var = cmd_env_var
+        self.script_candidates = list(script_candidates or [])
+        self.default_out_ext = default_out_ext
+        self.default_mime = default_mime
+        self.warmup_fn = warmup_fn
+        self._lock = asyncio.Lock()
+        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self.runner.on_close(self.terminate_active)
+
+    def terminate_active(self) -> None:
+        for p in list(self._active_procs.values()):
+            try:
+                p.terminate()
+            except ProcessLookupError:
+                pass
+
+    def load(self, r: Runner) -> None:
+        cmd = _resolve_command(self.cmd_env_var, self.script_candidates)
+        if not cmd:
+            msg = (f"No harness configured for {r.name}: set {self.cmd_env_var} or place harness script at "
+                   f"{', '.join(str(x) for x in self.script_candidates) or 'runtime/harness'}")
+            r.fail(msg)
+            raise RuntimeError(msg)
+        r.phase("opening", 0.2, f"cards {env_cards() or 'host'}")
+        if self.warmup_fn:
+            r.phase("warmup", 0.7, "warming up kernels")
+            self.warmup_fn()
+        r.phase("loading", 0.9, f"harness ready ({Path(cmd[-1]).name})")
+
+    async def execute_job(self, body: dict[str, Any], job_id: str | None = None) -> dict[str, Any]:
+        jid = job_id or str(body.get("_job_id") or uuid.uuid4().hex[:12])
+        cmd = _resolve_command(self.cmd_env_var, self.script_candidates)
+        if not cmd:
+            raise RuntimeError(f"missing {self.cmd_env_var} or harness script")
+        self.runner.job_start(jid, total_steps=4, detail="queued for card harness")
+        async with self._lock:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                req_file = td_p / "request.json"
+                out_file = td_p / f"output.{self.default_out_ext}"
+                req_payload = {**body, "_output_path": str(out_file), "_job_id": jid}
+                req_file.write_text(json.dumps(req_payload), encoding="utf-8")
+
+                env = _tt_env(extra={
+                    "MOATGATE_REQUEST_JSON": str(req_file),
+                    "MOATGATE_OUTPUT_PATH": str(out_file),
+                    "MOATGATE_JOB_ID": jid,
+                })
+                args = [*cmd, "--request", str(req_file), "--output", str(out_file)]
+                self.runner.job_step(jid, 1, 4, "running card inference")
+                proc = await asyncio.create_subprocess_exec(
+                    *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                )
+                self._active_procs[jid] = proc
+                try:
+                    assert proc.stdout is not None
+                    while True:
+                        if self.runner.job_cancelled(jid):
+                            proc.terminate()
+                            await proc.wait()
+                            raise asyncio.CancelledError("cancelled by Moatgate")
+                        try:
+                            line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=0.3)
+                        except asyncio.TimeoutError:
+                            continue
+                        if not line_b:
+                            break
+                        line = line_b.decode("utf-8", errors="replace").rstrip()
+                        self.runner.log(line)
+                        if line.startswith("MOATGATE_PROGRESS "):
+                            parts = line.split(" ", 2)
+                            if "/" in parts[1]:
+                                s_str, t_str = parts[1].split("/", 1)
+                                if s_str.isdigit() and t_str.isdigit():
+                                    self.runner.job_step(jid, int(s_str), int(t_str),
+                                                         parts[2] if len(parts) > 2 else "")
+                    rc = await proc.wait()
+                    if rc != 0:
+                        raise RuntimeError(f"harness exited with status {rc}")
+                finally:
+                    self._active_procs.pop(jid, None)
+
+                if not out_file.is_file():
+                    raise RuntimeError(f"harness did not write {out_file.name}")
+                raw = out_file.read_bytes()
+                self.runner.job_done(jid)
+                b64 = base64.b64encode(raw).decode("ascii")
+                if self.modality in ("image", "image_edit"):
+                    return {"created": int(time.time()), "data": [{"b64_json": b64,
+                                                                   "revised_prompt": body.get("prompt", "")}]}
+                return {
+                    "b64_data": b64,
+                    "mime_type": self.default_mime,
+                    "ext": self.default_out_ext,
+                    "ai_generated": True,
+                    "fake": False,
+                }

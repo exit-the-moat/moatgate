@@ -1,5 +1,5 @@
-import { useState } from "react";
-import { api, fmtTime, StateInfo } from "../api";
+import { useEffect, useState } from "react";
+import { api, ApiError, fmtTime, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 interface Key {
@@ -37,9 +37,28 @@ function allowed(k: Key) {
 
 export default function ApiKeys({ state }: { state: StateInfo }) {
   const keys = usePoll<{ data: Key[] }>("/api/keys", 0);
+  const users = usePoll<{ data: { username: string; role: string; email: string; disabled: number; created: number; last_seen: number | null }[] }>("/api/users", 0);
+  const oidc = usePoll<{ enabled: boolean; issuer_url: string; client_id: string; redirect_uri: string; default_role: string; scopes: string; client_secret_set: boolean }>("/api/auth/oidc", 0);
   const [show, setShow] = useState(false);
+  const [showUserModal, setShowUserModal] = useState(false);
+  const [noticeModal, setNoticeModal] = useState<{ plugin: string; message: string } | null>(null);
   const [created, setCreated] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [oidcEnabled, setOidcEnabled] = useState(false);
+  const [oidcIssuer, setOidcIssuer] = useState("");
+  const [oidcClientId, setOidcClientId] = useState("");
+  const [oidcSecret, setOidcSecret] = useState("");
+  const [oidcRole, setOidcRole] = useState("user");
+  const [oidcMsg, setOidcMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (oidc.data) {
+      setOidcEnabled(!!oidc.data.enabled);
+      setOidcIssuer(oidc.data.issuer_url || "");
+      setOidcClientId(oidc.data.client_id || "");
+      setOidcRole(oidc.data.default_role || "user");
+    }
+  }, [oidc.data]);
   const origin = window.location.origin;
   const live = (modality: string) => state.instances.some((i) => i.state === "ready" && i.modality === modality);
   const chatModel = state.instances.find((i) => i.modality === "chat")?.model_names[0] ?? "<model>";
@@ -139,22 +158,185 @@ a.messages.create(model="${chatModel}", max_tokens=256,
         </div>
       </section>
 
-      <section aria-label="Sign-in" className="col">
-        <div className="row"><h2>Sign-in &amp; users</h2><span className="badge">later phase</span></div>
-        <div className="row" style={{ alignItems: "stretch" }}>
-          {[["Local accounts", "user + password, roles admin / operator / user / viewer"], ["Microsoft Entra ID", "OpenID Connect, group → role mapping"], ["SAML 2.0", "any identity provider, metadata upload"]].map(([t, d]) => (
-            <div key={t} className="tile grow" style={{ minWidth: 220 }}><strong>{t}</strong><span className="small muted">{d}</span></div>
-          ))}
+      <section aria-label="Sign-in & RBAC" className="col">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>Local users &amp; RBAC</h2>
+          <button className="btn btn-primary" onClick={() => setShowUserModal(true)}>New user</button>
         </div>
-        <p className="small muted">Today Moatgate has one admin (password + API keys). Every request already carries a principal, so accounts plug in later without changing the API.</p>
+        <div className="table-wrap">
+          <table>
+            <thead><tr><th>Username</th><th>Role</th><th>Email</th><th>Status</th><th>Last seen</th><th /></tr></thead>
+            <tbody>
+              {(users.data?.data ?? []).map((u) => (
+                <tr key={u.username}>
+                  <td className="mono">{u.username}</td>
+                  <td>
+                    <select
+                      value={u.role}
+                      disabled={u.username === "admin"}
+                      onChange={(e) => api(`/api/users/${u.username}`, { method: "PATCH", body: { role: e.target.value } }).then(users.reload).catch((ex) => setErr(ex.message))}
+                    >
+                      {["admin", "operator", "user", "viewer"].map((r) => <option key={r} value={r}>{r}</option>)}
+                    </select>
+                  </td>
+                  <td className="small">{u.email || "–"}</td>
+                  <td><span className={`badge ${u.disabled ? "red" : "teal"}`}>{u.disabled ? "disabled" : "active"}</span></td>
+                  <td className="small">{fmtTime(u.last_seen)}</td>
+                  <td className="row">
+                    {u.username !== "admin" && (
+                      <>
+                        <button
+                          className="btn btn-small"
+                          onClick={() => api(`/api/users/${u.username}`, { method: "PATCH", body: { disabled: !u.disabled } }).then(users.reload)}
+                        >
+                          {u.disabled ? "Enable" : "Disable"}
+                        </button>
+                        <button
+                          className="btn btn-small btn-danger"
+                          onClick={() => window.confirm(`Delete user '${u.username}'?`) && api(`/api/users/${u.username}`, { method: "DELETE" }).then(users.reload)}
+                        >
+                          Delete
+                        </button>
+                      </>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </section>
 
-      {show && <NewKey state={state} onClose={() => setShow(false)} onCreated={(k) => { setCreated(k); keys.reload(); }} created={created} />}
+      <section aria-label="OIDC / SSO" className="panel">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>OpenID Connect (OIDC / Entra ID)</h2>
+          <span className={`badge ${oidcEnabled ? "teal" : ""}`}>{oidcEnabled ? "enabled" : "disabled"}</span>
+        </div>
+        <div className="row">
+          <label className="check">
+            <input type="checkbox" checked={oidcEnabled} onChange={(e) => setOidcEnabled(e.target.checked)} />
+            <span>Enable OIDC SSO</span>
+          </label>
+          <label className="field grow">Issuer URL<input type="url" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} placeholder="https://login.microsoftonline.com/<tenant>/v2.0" /></label>
+          <label className="field">Client ID<input type="text" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} /></label>
+          <label className="field">Client secret{oidc.data?.client_secret_set ? " (saved)" : ""}<input type="password" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} placeholder="write-only" /></label>
+          <label className="field">Default role
+            <select value={oidcRole} onChange={(e) => setOidcRole(e.target.value)}>
+              {["viewer", "user", "operator", "admin"].map((r) => <option key={r}>{r}</option>)}
+            </select>
+          </label>
+        </div>
+        <div className="row">
+          <button
+            className="btn btn-primary"
+            onClick={async () => {
+              setOidcMsg(null);
+              try {
+                await api("/api/auth/oidc", {
+                  method: "PUT",
+                  body: { enabled: oidcEnabled, issuer_url: oidcIssuer, client_id: oidcClientId, client_secret: oidcSecret || undefined, default_role: oidcRole },
+                });
+                setOidcSecret("");
+                setOidcMsg("OIDC configuration saved.");
+                oidc.reload();
+              } catch (e) {
+                setErr((e as Error).message);
+              }
+            }}
+          >
+            Save OIDC config
+          </button>
+          {oidcMsg && <span className="small teal">{oidcMsg}</span>}
+        </div>
+      </section>
+
+      {show && (
+        <NewKey
+          state={state}
+          onClose={() => setShow(false)}
+          onCreated={(k) => { setCreated(k); keys.reload(); }}
+          onRequireNotice={(plugin, message) => setNoticeModal({ plugin, message })}
+          created={created}
+        />
+      )}
+      {showUserModal && (
+        <NewUserModal
+          onClose={() => setShowUserModal(false)}
+          onCreated={() => { setShowUserModal(false); users.reload(); }}
+          onRequireNotice={(plugin, message) => setNoticeModal({ plugin, message })}
+        />
+      )}
+      {noticeModal && (
+        <div className="modal-back" role="dialog" aria-modal="true" aria-label="Hosted service notice">
+          <div className="modal">
+            <h2>Hosted-service operator notice ({noticeModal.plugin})</h2>
+            <div className="note amber">{noticeModal.message}</div>
+            <p className="small">Confirm that this instance complies with the model licence terms for shared or non-admin access.</p>
+            <div className="row">
+              <button
+                className="btn btn-primary"
+                onClick={async () => {
+                  await api(`/api/licences/${noticeModal.plugin}/acknowledge`, {
+                    body: { only_me: false, operator_terms_accepted: true },
+                  });
+                  setNoticeModal(null);
+                }}
+              >
+                Accept operator terms &amp; unlock
+              </button>
+              <button className="btn" onClick={() => setNoticeModal(null)}>Cancel</button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }
 
-function NewKey({ state, onClose, onCreated, created }: { state: StateInfo; onClose: () => void; onCreated: (k: string) => void; created: string | null }) {
+function NewUserModal({ onClose, onCreated, onRequireNotice }: { onClose: () => void; onCreated: () => void; onRequireNotice: (plugin: string, msg: string) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [role, setRole] = useState("user");
+  const [email, setEmail] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+
+  async function submit() {
+    setErr(null);
+    try {
+      await api("/api/users", { body: { username, password, role, email } });
+      onCreated();
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 428) {
+        onRequireNotice(e.body?.error?.plugin ?? "drama3", e.message);
+        return;
+      }
+      setErr((e as Error).message);
+    }
+  }
+
+  return (
+    <div className="modal-back" role="dialog" aria-modal="true" aria-label="New user">
+      <div className="modal">
+        <h2>New local user</h2>
+        <label className="field">Username<input type="text" value={username} onChange={(e) => setUsername(e.target.value)} placeholder="alice" /></label>
+        <label className="field">Password (min 8 chars)<input type="password" value={password} onChange={(e) => setPassword(e.target.value)} /></label>
+        <label className="field">Role
+          <select value={role} onChange={(e) => setRole(e.target.value)}>
+            {["user", "operator", "viewer", "admin"].map((r) => <option key={r}>{r}</option>)}
+          </select>
+        </label>
+        <label className="field">Email (optional)<input type="email" value={email} onChange={(e) => setEmail(e.target.value)} /></label>
+        {err && <div className="note error">{err}</div>}
+        <div className="row">
+          <button className="btn btn-primary" disabled={!username.trim() || password.length < 8} onClick={submit}>Create user</button>
+          <button className="btn" onClick={onClose}>Cancel</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function NewKey({ state, onClose, onCreated, onRequireNotice, created }: { state: StateInfo; onClose: () => void; onCreated: (k: string) => void; onRequireNotice: (plugin: string, msg: string) => void; created: string | null }) {
   const [name, setName] = useState("");
   const [admin, setAdmin] = useState(false);
   const [models, setModels] = useState("");
@@ -178,6 +360,10 @@ function NewKey({ state, onClose, onCreated, created }: { state: StateInfo; onCl
       });
       onCreated(r.key);
     } catch (e) {
+      if (e instanceof ApiError && e.status === 428) {
+        onRequireNotice(e.body?.error?.plugin ?? "drama3", e.message);
+        return;
+      }
       setErr((e as Error).message);
     }
   }

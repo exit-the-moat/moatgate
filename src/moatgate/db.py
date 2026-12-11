@@ -63,6 +63,88 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_jobs_kind_created ON jobs(kind, created DESC);
     """,
+    # 3: telemetry history, outputs gallery, conversations, multi-user accounts, licence notices, builds
+    """
+    CREATE TABLE telemetry_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts REAL NOT NULL,
+        card INTEGER NOT NULL,
+        temp_c REAL,
+        power_w REAL,
+        ddr_used_gb REAL,
+        ddr_total_gb REAL,
+        aiclk_mhz INTEGER,
+        instance_id TEXT,
+        state TEXT
+    );
+    CREATE INDEX idx_telemetry_ts_card ON telemetry_history(ts DESC, card);
+
+    CREATE TABLE outputs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        model TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL,
+        poster_path TEXT,
+        mime TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        metadata_json TEXT NOT NULL DEFAULT '{}',
+        pinned INTEGER NOT NULL DEFAULT 0,
+        principal TEXT,
+        created REAL NOT NULL
+    );
+    CREATE INDEX idx_outputs_kind_created ON outputs(kind, created DESC);
+
+    CREATE TABLE conversations (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        model TEXT NOT NULL DEFAULT '',
+        system_prompt TEXT NOT NULL DEFAULT '',
+        messages_json TEXT NOT NULL DEFAULT '[]',
+        principal TEXT,
+        created REAL NOT NULL,
+        updated REAL NOT NULL
+    );
+    CREATE INDEX idx_conversations_updated ON conversations(updated DESC);
+
+    CREATE TABLE users (
+        username TEXT PRIMARY KEY,
+        role TEXT NOT NULL DEFAULT 'user',
+        pw_hash TEXT NOT NULL,
+        email TEXT NOT NULL DEFAULT '',
+        disabled INTEGER NOT NULL DEFAULT 0,
+        created REAL NOT NULL,
+        last_seen REAL
+    );
+
+    CREATE TABLE licence_notices (
+        plugin_id TEXT PRIMARY KEY,
+        version TEXT NOT NULL DEFAULT '',
+        licence_name TEXT NOT NULL DEFAULT '',
+        hosted_service TEXT NOT NULL DEFAULT 'unknown',
+        osi INTEGER NOT NULL DEFAULT 0,
+        attribution INTEGER NOT NULL DEFAULT 0,
+        ai_disclosure INTEGER NOT NULL DEFAULT 0,
+        only_me INTEGER NOT NULL DEFAULT 1,
+        operator_terms_accepted INTEGER NOT NULL DEFAULT 0,
+        notice_path TEXT NOT NULL DEFAULT '',
+        reviewed_by TEXT,
+        reviewed_at REAL
+    );
+
+    CREATE TABLE builds (
+        id TEXT PRIMARY KEY,
+        plugin_id TEXT NOT NULL,
+        version TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        status TEXT NOT NULL,
+        log_path TEXT NOT NULL,
+        started REAL NOT NULL,
+        finished REAL,
+        error TEXT
+    );
+    CREATE INDEX idx_builds_plugin_started ON builds(plugin_id, started DESC);
+    """,
 ]
 
 
