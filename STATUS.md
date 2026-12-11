@@ -1,9 +1,32 @@
-# Moatgate status: PAUSED 15 Nov 2026
+# Moatgate status: Updated 11 Dec 2026
 
-**Paused 15 Nov 2026 (maintainer's decision): on the backburner, long term. Publishing only after a video.** All five
-repos are private and in sync (`exit-the-moat/moatgate`, `moatgate-index`, `moatgate-plugin-qwen38-27b`,
-`moatgate-plugin-drama3`, `moatgate-plugin-whisper`; key backup in `moatgate-keys`). Phase 1b (core in fake mode) is
-done; the Whisper plugin also runs for real on CPU. No card work was done.
+**Phase 1b core + Web UI + 11 model plugins (fake mode, local only; publishing only after a video).**
+Repos in sync locally (`exit-the-moat/moatgate`, `moatgate-index`, and 11 `moatgate-plugin-*` repos; key backup in
+`moatgate-keys`). Whisper also runs for real on CPU. No card work was done in Moatgate core yet (card ports live
+in `ExitTheMoat-github` and `ExitTheMoatChannel` research logs until phase 1a).
+
+**Explicitly excluded:** **MiniMax H3** is intentionally NOT included in Moatgate (`ExitTheMoatChannel/CLAUDE.md`:
+H3 never goes into Moatgate or any hosted service without flow-down terms and explicit maintainer OK).
+
+## Dec 2026 improvements
+
+- **New modalities & async job API**: added `music` modality (`POST/GET/DELETE /v1/audio/music`), `video` async job API
+  (`POST/GET/DELETE /v1/videos` for T2V, I2V, and video super-resolution), and `POST /v1/images/edits` (JSON +
+  multipart). Backed by SQLite `jobs` table and `JobManager`, plus generic fake runners (`moatgate_runner.fakes`) for
+  video (MP4 + poster) and music (stereo WAV).
+- **4-card ring & hardware detection**: added `"ring"` link preset in `inventory.py`, real `tt-smi -s` JSON + Linux
+  hwmon sensor reading (when `/dev/tenstorrent` + `tt-smi` exist), 3-card column in `what_runs()`, and Prometheus
+  `GET /metrics`.
+- **Web UI**: enabled the **Video** and **Music** Playground tabs (job submission, progress polling, player, AI-generated
+  badge), added image edit mode & size presets, fixed model auto-selection across tabs, added modality filters &
+  all-connected-subset card placement & Stop All in **Card plan**, added 3-card matrix column & version rollback UI in
+  **Plugins & updates**, added card reset / inventory override / third-party index management in **Settings**, and
+  surfaced OSI / attribution / AI-disclosure flags in **Models & downloads**.
+- **Plugins (11 total)**:
+  - Updated: `qwen38-27b` (`1.1.0`, added `4card` TP=4 262k context topology from Ep5).
+  - Official: `drama3`, `whisper`, `qwen-image-2512` (2512 + Edit-2511), `wan22-a14b` (T2V/I2V/Lightning/Distill),
+    `ltx25` (2card/4card-tp4/4card-2x2), `inkling2-mini` (1/2/4 cards, 1M context), `minimax-music3` (1/2/3/4 cards).
+  - Experimental (unreleased episodes / research): `qwen-image-21`, `qwen4-35b-a3b` (DFlash2 + Paged-KV), `seedvr2-7b`.
 
 Renamed from Drawbridge on 14 Nov (DECISIONS D-30): GitHub repos, local folders and the signing key folder
 (`%USERPROFILE%\.moatgate\index-signing\`) all use the new name.

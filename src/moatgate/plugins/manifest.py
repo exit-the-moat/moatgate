@@ -16,14 +16,15 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from .. import SUPPORTED_PLUGIN_APIS
 
-MODALITIES = ("chat", "tts", "stt", "image", "video", "embed", "rerank", "classify", "other")
+MODALITIES = ("chat", "tts", "stt", "image", "video", "music", "embed", "rerank", "classify", "other")
 # Modality -> the public routes it may declare
 ROUTES = {
     "chat": {"POST /v1/chat/completions", "POST /v1/completions", "POST /v1/messages"},
     "tts": {"POST /v1/audio/speech"},
     "stt": {"POST /v1/audio/transcriptions"},
-    "image": {"POST /v1/images/generations"},
+    "image": {"POST /v1/images/generations", "POST /v1/images/edits"},
     "video": {"POST /v1/videos"},
+    "music": {"POST /v1/audio/music"},
     "embed": {"POST /v1/embeddings"},
 }
 Measured = Union[float, Literal["unmeasured"]]
@@ -105,6 +106,9 @@ class Licence(_M):
     summary: str = ""
     restrictions: list[str] = Field(default_factory=list)
     url: str | None = None
+    osi: bool | None = None
+    attribution: str | None = None
+    ai_disclosure: bool = False
 
 
 class Requires(_M):
@@ -145,7 +149,7 @@ class Manifest(_M):
     version: str
     display_name: str
     summary: str = ""
-    modality: Literal["chat", "tts", "stt", "image", "video", "embed", "rerank", "classify", "other"]
+    modality: Literal["chat", "tts", "stt", "image", "video", "music", "embed", "rerank", "classify", "other"]
     api: list[str]
     model_names: list[str] = Field(min_length=1)
     tool_parser: Literal["qwen3", "hermes", "none"] = "none"

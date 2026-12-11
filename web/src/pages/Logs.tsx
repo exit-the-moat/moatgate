@@ -5,8 +5,15 @@ import { usePoll } from "../App";
 export default function Logs({ state }: { state: StateInfo }) {
   const [key, setKey] = useState(state.instances[0]?.key ?? "");
   const [lines, setLines] = useState<string[]>([]);
+  const [evFilter, setEvFilter] = useState("");
   const pre = useRef<HTMLPreElement>(null);
   const events = usePoll<{ data: { id: number; ts: number; kind: string; principal: string | null; detail: any }[] }>("/api/events?limit=200", 5000);
+
+  useEffect(() => {
+    if ((!key || !state.instances.some((i) => i.key === key)) && state.instances.length > 0) {
+      setKey(state.instances[0].key);
+    }
+  }, [state.instances, key]);
 
   useEffect(() => {
     setLines([]);
@@ -39,12 +46,17 @@ export default function Logs({ state }: { state: StateInfo }) {
         <pre className="log" ref={pre} style={{ maxHeight: 420 }}>{lines.join("\n") || "…"}</pre>
       </section>
       <section className="col">
-        <h2>Events</h2>
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>Events</h2>
+          <input type="search" placeholder="Filter events…" value={evFilter} onChange={(e) => setEvFilter(e.target.value)} style={{ maxWidth: 260 }} aria-label="Filter events" />
+        </div>
         <div className="table-wrap">
           <table>
             <thead><tr><th>Time</th><th>Event</th><th>By</th><th>Detail</th></tr></thead>
             <tbody>
-              {(events.data?.data ?? []).map((e) => (
+              {(events.data?.data ?? [])
+                .filter((e) => !evFilter || e.kind.toLowerCase().includes(evFilter.toLowerCase()) || JSON.stringify(e.detail).toLowerCase().includes(evFilter.toLowerCase()))
+                .map((e) => (
                 <tr key={e.id}>
                   <td className="small">{fmtTime(e.ts)}</td>
                   <td className="mono">{e.kind}</td>

@@ -107,7 +107,7 @@ class PluginStore:
         from ..control.inventory import fake_inventory
         inv = self.core.inventory()
         invs = {0: inv}
-        for n in (1, 2, 4):
+        for n in (1, 2, 3, 4):
             invs[n] = inv if len(inv.cards) >= n else fake_inventory(0)
         return matrix(self.index.entries(), invs, self._disk_free_gb())
 

@@ -279,6 +279,19 @@ async def transcriptions(request: Request, p: Principal = Depends(get_principal)
 
 
 # ---------------------------------------------------------------------------------------------------- images
+def _save_image_outputs(data: dict, g: Gateway, base: str, fmt: str) -> dict:
+    if fmt == "url":
+        out = g.core.settings.outputs_dir / "images"
+        out.mkdir(parents=True, exist_ok=True)
+        for d in data.get("data", []):
+            b = d.pop("b64_json", None)
+            if b:
+                name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.png"
+                (out / name).write_bytes(base64.b64decode(b))
+                d["url"] = f"{base}/outputs/images/{name}"
+    return data
+
+
 async def images(request: Request, p: Principal = Depends(get_principal)):
     body = await json_body(request)
     require(body, "prompt", str)
@@ -291,18 +304,128 @@ async def images(request: Request, p: Principal = Depends(get_principal)):
         resp = await g.post_json(t.instance, "/v1/images/generations", body)
     if resp.status_code >= 400:
         raise g.runner_error(resp)
-    data = resp.json()
-    if fmt == "url":
-        out = g.core.settings.outputs_dir / "images"
-        out.mkdir(parents=True, exist_ok=True)
-        base = str(request.base_url).rstrip("/")
-        for d in data.get("data", []):
-            b = d.pop("b64_json", None)
-            if b:
-                name = f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}.png"
-                (out / name).write_bytes(base64.b64decode(b))
-                d["url"] = f"{base}/outputs/images/{name}"
-    return JSONResponse(data)
+    base = str(request.base_url).rstrip("/")
+    return JSONResponse(_save_image_outputs(resp.json(), g, base, fmt))
+
+
+async def image_edits(request: Request, p: Principal = Depends(get_principal)):
+    ct = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        body: dict[str, Any] = {}
+        images_b64: list[str] = []
+        for k, v in form.multi_items():
+            if hasattr(v, "read"):
+                raw = await v.read()
+                if k in ("image", "image[]", "images"):
+                    images_b64.append(base64.b64encode(raw).decode("ascii"))
+                elif k == "mask":
+                    body["mask"] = base64.b64encode(raw).decode("ascii")
+            else:
+                body[k] = v
+        if images_b64:
+            body["images"] = images_b64
+            if len(images_b64) == 1:
+                body["image"] = images_b64[0]
+        if "extra" in body and isinstance(body["extra"], str):
+            try:
+                body["extra"] = json.loads(body["extra"])
+            except ValueError:
+                pass
+        for int_key in ("n", "seed", "steps"):
+            if int_key in body and isinstance(body[int_key], str) and body[int_key].lstrip("-").isdigit():
+                body[int_key] = int(body[int_key])
+    else:
+        body = await json_body(request)
+    require(body, "prompt", str)
+    g = gw(request)
+    t = await g.resolve(require(body, "model", str), p, "image", "POST /v1/images/edits")
+    fmt = body.get("response_format") or "url"
+    body["model"] = t.name
+    body["response_format"] = "b64_json"
+    async with g.slot(t.instance):
+        resp = await g.post_json(t.instance, "/v1/images/edits", body)
+    if resp.status_code >= 400:
+        raise g.runner_error(resp)
+    base = str(request.base_url).rstrip("/")
+    return JSONResponse(_save_image_outputs(resp.json(), g, base, fmt))
+
+
+# ---------------------------------------------------------------------------------------------------- video & music jobs
+async def _submit_job(kind: str, request: Request, p: Principal):
+    ct = (request.headers.get("content-type") or "").lower()
+    if "multipart/form-data" in ct:
+        form = await request.form()
+        body: dict[str, Any] = {}
+        for k, v in form.multi_items():
+            if hasattr(v, "read"):
+                raw = await v.read()
+                body[k] = base64.b64encode(raw).decode("ascii")
+            else:
+                body[k] = v
+        for int_key in ("frames", "fps", "seed", "steps"):
+            if int_key in body and isinstance(body[int_key], str) and body[int_key].lstrip("-").isdigit():
+                body[int_key] = int(body[int_key])
+        if "duration_s" in body and isinstance(body["duration_s"], str):
+            try:
+                body["duration_s"] = float(body["duration_s"])
+            except ValueError:
+                pass
+    else:
+        body = await json_body(request)
+    model = require(body, "model", str)
+    route = "POST /v1/videos" if kind == "video" else "POST /v1/audio/music"
+    if kind == "video":
+        task = body.get("task") or body.get("mode") or "t2v"
+        if task != "upscale" and not body.get("input_video") and not body.get("prompt"):
+            raise APIError(400, "invalid_request_error", "'prompt' is required", param="prompt")
+    else:
+        if not body.get("caption") and not body.get("prompt") and not body.get("lyrics"):
+            raise APIError(400, "invalid_request_error", "'caption' or 'lyrics' is required", param="caption")
+    g = gw(request)
+    t = await g.resolve(model, p, kind, route)
+    body["model"] = t.name
+    base = str(request.base_url).rstrip("/")
+    job = g.core.jobs.submit(kind, t.name, body, t, p.name, base)
+    return JSONResponse(job, status_code=202)
+
+
+async def create_video(request: Request, p: Principal = Depends(get_principal)):
+    return await _submit_job("video", request, p)
+
+
+async def list_videos(request: Request, limit: int = 50, p: Principal = Depends(get_principal)):
+    return {"object": "list", "data": gw(request).core.jobs.list("video", limit=min(max(1, limit), 200))}
+
+
+async def get_video(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    job = gw(request).core.jobs.get(job_id, "video")
+    if not job:
+        raise APIError(404, "not_found_error", f"video job '{job_id}' not found")
+    return job
+
+
+async def delete_video(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    return gw(request).core.jobs.cancel(job_id, "video")
+
+
+async def create_music(request: Request, p: Principal = Depends(get_principal)):
+    return await _submit_job("music", request, p)
+
+
+async def list_music(request: Request, limit: int = 50, p: Principal = Depends(get_principal)):
+    return {"object": "list", "data": gw(request).core.jobs.list("music", limit=min(max(1, limit), 200))}
+
+
+async def get_music(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    job = gw(request).core.jobs.get(job_id, "music")
+    if not job:
+        raise APIError(404, "not_found_error", f"music job '{job_id}' not found")
+    return job
+
+
+async def delete_music(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    return gw(request).core.jobs.cancel(job_id, "music")
 
 
 async def outputs(kind: str, name: str, request: Request, p: Principal = Depends(get_principal)):
@@ -347,6 +470,15 @@ ROUTES = [
     ("POST", "/v1/audio/speech", speech),
     ("POST", "/v1/audio/transcriptions", transcriptions),
     ("POST", "/v1/images/generations", images),
+    ("POST", "/v1/images/edits", image_edits),
+    ("POST", "/v1/videos", create_video),
+    ("GET", "/v1/videos", list_videos),
+    ("GET", "/v1/videos/{job_id}", get_video),
+    ("DELETE", "/v1/videos/{job_id}", delete_video),
+    ("POST", "/v1/audio/music", create_music),
+    ("GET", "/v1/audio/music", list_music),
+    ("GET", "/v1/audio/music/{job_id}", get_music),
+    ("DELETE", "/v1/audio/music/{job_id}", delete_music),
 ]
 MODEL_ROUTES = [
     ("GET", "/v1/models", openai_models),

@@ -43,6 +43,26 @@ MIGRATIONS: list[str] = [
     CREATE TABLE plugin_active (id TEXT PRIMARY KEY, version TEXT NOT NULL);
     CREATE TABLE switches (id TEXT PRIMARY KEY, body TEXT NOT NULL, created REAL NOT NULL);
     """,
+    # 2: async jobs (video & music generation)
+    """
+    CREATE TABLE jobs (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        model TEXT NOT NULL,
+        plugin_id TEXT NOT NULL,
+        status TEXT NOT NULL,
+        progress REAL NOT NULL DEFAULT 0.0,
+        detail TEXT NOT NULL DEFAULT '',
+        request_json TEXT NOT NULL,
+        result_json TEXT,
+        error TEXT,
+        principal TEXT,
+        created REAL NOT NULL,
+        updated REAL NOT NULL,
+        finished REAL
+    );
+    CREATE INDEX idx_jobs_kind_created ON jobs(kind, created DESC);
+    """,
 ]
 
 

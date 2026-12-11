@@ -5,24 +5,49 @@ import { usePoll } from "../App";
 export default function Settings({ state, onLogout }: { state: StateInfo; onLogout: () => void }) {
   const [pw, setPw] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
   const voices = usePoll<{ data: { id: string; name: string; bytes: number }[] }>("/api/voices", 0);
   const health = usePoll<{ version: string; links?: Record<string, string> }>("/api/health", 0);
   const [vName, setVName] = useState("");
   const [vText, setVText] = useState("");
   const [vFile, setVFile] = useState<File | null>(null);
   const [consent, setConsent] = useState(false);
+  const [linksEdit, setLinksEdit] = useState(() => state.inventory.links.map((l) => `${l.a}-${l.b}`).join(", "));
+  const [disabledEdit, setDisabledEdit] = useState<number[]>(() => state.inventory.cards.filter((c) => !c.enabled).map((c) => c.index));
+  const [idxName, setIdxName] = useState("");
+  const [idxUrl, setIdxUrl] = useState("");
+  const [idxKey, setIdxKey] = useState("");
   const inv = state.inventory;
+  const attributions = [...new Set(state.plugins.map((p) => p.licence.attribution).filter(Boolean) as string[])];
+
+  async function saveOverride() {
+    setErr(null);
+    setMsg(null);
+    try {
+      const links = linksEdit
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => s.split("-").map((x) => parseInt(x.trim(), 10)))
+        .filter((pair) => pair.length === 2 && !pair.some(Number.isNaN));
+      await api("/api/inventory/override", { method: "PUT", body: { links, disabled: disabledEdit } });
+      setMsg("Hardware override saved.");
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
 
   return (
     <>
       <header className="page-head">
         <div>
           <h1>Settings</h1>
-          <p className="sub">Admin password, voice references, and what Moatgate detected on this host.</p>
+          <p className="sub">Admin password, hardware overrides, card resets, extra indexes, and voice references.</p>
         </div>
         <button className="btn" onClick={() => api("/api/auth/logout", { method: "POST" }).finally(onLogout)}>Sign out</button>
       </header>
       {msg && <div className="note info">{msg}</div>}
+      {err && <div className="note error">{err}</div>}
 
       <div className="split">
         <section className="wide panel" aria-label="Hardware">
@@ -46,23 +71,77 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
               </tbody>
             </table>
           </div>
-          <p className="small muted">Reset unit: all cards in a linked group ({inv.linked_groups.map((g) => g.join("+")).join(", ") || "none"}). A per-card reset is not verified yet.</p>
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <p className="small muted">Reset unit: all cards in a linked group ({inv.linked_groups.map((g) => g.join("+")).join(", ") || "none"}). Per-card reset is not verified yet.</p>
+            <div className="row">
+              {inv.linked_groups.map((g) => (
+                <button
+                  key={g.join("+")}
+                  className="btn btn-small"
+                  onClick={() => window.confirm(`Reset linked card group ${g.join("+")}? Refused if any card is in use.`) &&
+                    api("/api/cards/reset", { body: { cards: g } }).then((r) => setMsg(r.ok ? `Reset cards ${r.cards.join("+")}: ${r.output}` : `Reset failed: ${r.output}`)).catch((e) => setErr(e.message))}
+                >
+                  Reset {g.join("+")}
+                </button>
+              ))}
+            </div>
+          </div>
+          <details>
+            <summary className="small">Inventory override (links / disabled cards)</summary>
+            <div className="col" style={{ marginTop: 10 }}>
+              <label className="field">
+                Link pairs (comma-separated, e.g. 0-1, 1-2, 2-3, 3-0)
+                <input type="text" value={linksEdit} onChange={(e) => setLinksEdit(e.target.value)} />
+              </label>
+              <div className="row">
+                <span className="small muted">Disabled cards:</span>
+                {inv.cards.map((c) => (
+                  <label key={c.index} className="check">
+                    <input
+                      type="checkbox"
+                      checked={disabledEdit.includes(c.index)}
+                      onChange={(e) => setDisabledEdit(e.target.checked ? [...disabledEdit, c.index] : disabledEdit.filter((x) => x !== c.index))}
+                    />
+                    <span>Card {c.index}</span>
+                  </label>
+                ))}
+              </div>
+              <div className="row">
+                <button className="btn btn-small" onClick={saveOverride}>Apply override</button>
+                <button className="btn btn-small" onClick={() => api("/api/inventory/override", { method: "DELETE" }).then(() => setMsg("Override cleared.")).catch((e) => setErr(e.message))}>Clear override</button>
+              </div>
+            </div>
+          </details>
         </section>
 
         <section className="side panel" aria-label="Password">
           <h2>Admin password</h2>
           <label className="field">New password (8+ characters)<input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></label>
-          <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setMsg(e.message))}>Change password</button>
+          <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setErr(e.message))}>Change password</button>
         </section>
       </div>
 
       <section className="panel" aria-label="About">
         <h2>About</h2>
         <p className="small muted">Moatgate {health.data?.version ?? ""}. Updates and plugins are only accepted when their signatures and hashes check out; these links are pointers.</p>
+        {attributions.length > 0 && (
+          <div className="note info">Model notices: {attributions.join(" · ")}</div>
+        )}
         <div className="row small">
           {Object.entries(health.data?.links ?? {}).map(([k, v]) => (
             <a key={k} href={v} target="_blank" rel="noreferrer">{k}: {v.replace(/^https:\/\//, "")}</a>
           ))}
+        </div>
+      </section>
+
+      <section className="panel" aria-label="Third-party plugin indexes">
+        <h2>Third-party plugin indexes</h2>
+        <p className="small muted">Add a community or private minisign-signed index. Takes effect after a restart.</p>
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <label className="field" style={{ minWidth: 140 }}>Name<input type="text" value={idxName} onChange={(e) => setIdxName(e.target.value)} placeholder="my-index" /></label>
+          <label className="field grow">Index URL<input type="text" value={idxUrl} onChange={(e) => setIdxUrl(e.target.value)} placeholder="https://example.com/moatgate-index" /></label>
+          <label className="field grow">Minisign public key<input type="text" value={idxKey} onChange={(e) => setIdxKey(e.target.value)} placeholder="RW..." /></label>
+          <button className="btn" disabled={!idxName || !idxUrl || !idxKey} onClick={() => api("/api/store/indexes", { body: { name: idxName, url: idxUrl, pubkey: idxKey } }).then((r) => { setMsg(r.note || "Index added."); setIdxName(""); setIdxUrl(""); setIdxKey(""); }).catch((e) => setErr(e.message))}>Add index</button>
         </div>
       </section>
 

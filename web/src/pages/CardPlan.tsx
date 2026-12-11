@@ -25,14 +25,33 @@ function connected(inv: Inventory, cards: number[]): boolean {
   return seen.size === set.size;
 }
 
-/** Card sets of size n that contain `anchor`, contiguous first, honouring the link requirement. */
+/** Card sets of size n that contain `anchor`, contiguous first, then all connected subsets of enabled cards. */
 function candidateSets(inv: Inventory, n: number, anchor: number, linked: boolean): number[][] {
   const all = inv.cards.filter((c) => c.enabled).map((c) => c.index);
+  if (!all.includes(anchor) || all.length < n) return [];
+  const seen = new Set<string>();
   const out: number[][] = [];
+  const add = (s: number[]) => {
+    const sorted = [...s].sort((a, b) => a - b);
+    const k = sorted.join(",");
+    if (!seen.has(k) && (!linked || connected(inv, sorted))) {
+      seen.add(k);
+      out.push(sorted);
+    }
+  };
   for (let start = anchor - n + 1; start <= anchor; start++) {
     const s = Array.from({ length: n }, (_, i) => start + i);
-    if (s.every((x) => all.includes(x)) && (!linked || connected(inv, s))) out.push(s);
+    if (s.every((x) => all.includes(x))) add(s);
   }
+  const rest = all.filter((c) => c !== anchor);
+  function comb(idx: number, cur: number[]) {
+    if (cur.length === n) {
+      add(cur);
+      return;
+    }
+    for (let i = idx; i < rest.length; i++) comb(i + 1, [...cur, rest[i]]);
+  }
+  comb(0, [anchor]);
   return out;
 }
 
@@ -50,13 +69,22 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   const [draft, setDraft] = useState<Plan>(() => state.current_plan ?? state.last_plan ?? { name: "unsaved plan", assignments: [] });
   const [presetId, setPresetId] = useState<string | null>(draft.id ?? null);
   const [selected, setSelected] = useState<string | null>(null);
+  const [modFilter, setModFilter] = useState<string>("all");
   const [dragOver, setDragOver] = useState<string | null>(null);
   const [validation, setValidation] = useState<Validation | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   const pluginById = useMemo(() => Object.fromEntries(plugins.map((p) => [p.id, p])), [plugins]);
-  const weightsReady = (pid: string) => models.data?.names.find((n) => n.plugin === pid)?.weights_ready ?? true;
+  const weightsReady = (pid: string) => {
+    const rows = models.data?.names.filter((n) => n.plugin === pid) ?? [];
+    return rows.length === 0 ? true : rows.some((n) => n.weights_ready);
+  };
+  const filteredPlugins = useMemo(() => {
+    if (modFilter === "all") return plugins;
+    if (modFilter === "audio") return plugins.filter((p) => ["tts", "stt", "music"].includes(p.modality));
+    return plugins.filter((p) => p.modality === modFilter);
+  }, [plugins, modFilter]);
 
   useEffect(() => {
     const t = setTimeout(() => {
@@ -213,6 +241,29 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
           <p className="sub">Drag a workload onto one or more cards (or tap it, then tap a card). Apply switches everything in one go; unchanged workloads keep running.</p>
         </div>
         <div className="row">
+          {state.instances.length > 0 && (
+            <button
+              className="btn btn-danger"
+              disabled={busy || !!running}
+              onClick={async () => {
+                if (!window.confirm("Stop all running workloads and clear the active plan?")) return;
+                setBusy(true);
+                setMsg(null);
+                try {
+                  const emptyPlan: Plan = { name: "empty", assignments: [] };
+                  const sw = await api<{ id: string }>("/api/apply", { body: emptyPlan });
+                  reload();
+                  go("switch/" + sw.id);
+                } catch (e) {
+                  setMsg((e as Error).message);
+                } finally {
+                  setBusy(false);
+                }
+              }}
+            >
+              Stop all
+            </button>
+          )}
           <button className="btn" onClick={savePreset} disabled={!draft.assignments.length}>Save as preset</button>
           {presetId && <button className="btn btn-danger" onClick={deletePreset}>Delete preset</button>}
           <button className="btn btn-primary" onClick={apply} disabled={busy || !!running || !validation?.ok}>
@@ -319,8 +370,16 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
         <aside aria-label="Workloads" className="side panel">
           <h2>Workloads</h2>
           <p className="small muted">Installed plugins. Drag onto cards, or tap one and then a card.</p>
-          {plugins.map((p) => {
+          <div className="row" style={{ gap: 6 }}>
+            {([["all", "All"], ["chat", "Chat"], ["image", "Image"], ["video", "Video"], ["audio", "Audio"]] as const).map(([k, lbl]) => (
+              <button key={k} className={`chip ${modFilter === k ? "on" : ""}`} style={{ minHeight: 32, padding: "0 12px", fontSize: 12 }} onClick={() => setModFilter(k)}>
+                {lbl}
+              </button>
+            ))}
+          </div>
+          {filteredPlugins.map((p) => {
             const ready = weightsReady(p.id);
+            const cardBadges = [...new Set(p.topologies.map((t) => (t.cards === 0 ? "CPU" : `${t.cards}c`)))];
             return (
               <button
                 key={p.id}
@@ -330,19 +389,18 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
                 onClick={() => setSelected(selected === p.id ? null : p.id)}
                 aria-pressed={selected === p.id}
               >
-                <span style={{ fontWeight: 600 }}>{p.display_name}</span>
+                <div className="row" style={{ justifyContent: "space-between", width: "100%" }}>
+                  <span style={{ fontWeight: 600 }}>{p.display_name}</span>
+                  <span className="tiny mono muted">{cardBadges.join(" · ")}</span>
+                </div>
                 <span className="tiny muted">
-                  {MODALITY_LABEL[p.modality]} · {topoText(p)}
+                  {MODALITY_LABEL[p.modality] ?? p.modality} · {topoText(p)}
                 </span>
                 {!ready && <span className="tiny amber">weights not downloaded</span>}
               </button>
             );
           })}
-          {plugins.length === 0 && <p className="small muted">No plugins installed yet.</p>}
-          <div className="workload disabled" aria-disabled="true">
-            <span style={{ fontWeight: 600 }} className="muted">Video · later</span>
-            <span className="tiny muted">a plugin slot for new model types</span>
-          </div>
+          {filteredPlugins.length === 0 && <p className="small muted">No matching plugins installed.</p>}
           <a href="#/plugins" className="small">Get more plugins →</a>
           <a href="#/models" className="small">Download weights →</a>
         </aside>

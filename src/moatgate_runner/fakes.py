@@ -1,12 +1,14 @@
 """Generic fake runners for ``MOATGATE_FAKE=1`` (plan section 7, "GPU-less dev mode").
 
-``python -m moatgate_runner.fakes --modality chat|tts|stt|image``
+``python -m moatgate_runner.fakes --modality chat|tts|stt|image|video|music``
 
 - chat: deterministic word-by-word replies, OpenAI chat shape (stream + non-stream), ``reasoning_content`` when
   thinking is on, Qwen-style ``<tool_call>`` output when a tool's name appears in the last user message, ``/tokenize``.
 - tts: a short sine tone as WAV (or raw PCM), length grows with the text.
 - stt: a fake transcript naming the upload size (plugins may use faster-whisper for real instead).
-- image: a placeholder PNG (brand colours) with prompt and seed in a PNG text chunk.
+- image: a placeholder PNG (brand colours) with prompt and seed in a PNG text chunk, plus ``/v1/images/edits``.
+- video: a placeholder clip (MP4 if ffmpeg is present, else a valid minimal MP4 box + brand-coloured PNG poster).
+- music: a multi-note stereo/mono WAV arpeggio scaled to the requested duration.
 
 Fake load phases: ``cache_build`` (first load per cache dir only), ``loading``, ``warmup``. Failure injection for tests:
 ``MOATGATE_FAKE_FAIL_OPEN=N`` fails the first N device opens with the known ethernet-core signature;
@@ -246,15 +248,22 @@ def placeholder_png(w: int, h: int, prompt: str, seed: int) -> bytes:
 
 
 def build_image(r: Runner, sizes: list[str]) -> None:
-    @r.app.post("/v1/images/generations")
-    async def gen(request: Request):
-        body = await request.json()
+    def _validate_size(body: dict) -> tuple[str, int, int] | JSONResponse:
         size = body.get("size") or sizes[0]
         if size not in sizes:
             return JSONResponse({"error": {"message": f"size '{size}' is not warmed up; available: "
                                                       f"{', '.join(sizes)}", "type": "invalid_request_error",
                                            "param": "size"}}, status_code=400)
         w, h = (int(x) for x in size.split("x"))
+        return size, w, h
+
+    @r.app.post("/v1/images/generations")
+    async def gen(request: Request):
+        body = await request.json()
+        res = _validate_size(body)
+        if isinstance(res, JSONResponse):
+            return res
+        _size, w, h = res
         n = int(body.get("n") or 1)
         extra = body.get("extra") or {}
         seed = int(extra.get("seed", body.get("seed", 0)) or 0)
@@ -265,12 +274,144 @@ def build_image(r: Runner, sizes: list[str]) -> None:
                  "revised_prompt": body.get("prompt", "")} for i in range(n)]
         return {"created": int(time.time()), "data": data}
 
+    @r.app.post("/v1/images/edits")
+    async def edit(request: Request):
+        body = await request.json()
+        res = _validate_size(body)
+        if isinstance(res, JSONResponse):
+            return res
+        _size, w, h = res
+        n = int(body.get("n") or 1)
+        extra = body.get("extra") or {}
+        seed = int(extra.get("seed", body.get("seed", 0)) or 0)
+        refs = len(body.get("images") or ([body["image"]] if body.get("image") else []))
+        await asyncio.sleep(0.5 * speed())
+        prompt = f"[edit refs={refs}] {body.get('prompt', '')}"
+        data = [{"b64_json": base64.b64encode(placeholder_png(w // 8, h // 8, prompt, seed + i)).decode(),
+                 "revised_prompt": prompt} for i in range(n)]
+        return {"created": int(time.time()), "data": data}
+
+
+# ------------------------------------------------------------------------------------------------ video
+def _minimal_mp4_bytes(w: int, h: int, seconds: float, fps: int) -> tuple[bytes, str]:
+    """Generate a tiny playable MP4 via ffmpeg if installed, otherwise a minimal valid ftyp+moov+mdat container."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    ff = shutil.which("ffmpeg")
+    if ff:
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td) / "fake.mp4"
+            dur = max(0.5, min(seconds, 2.0))
+            p = subprocess.run(
+                [ff, "-y", "-f", "lavfi", "-i", f"color=c=#012243:s={max(64, w // 4)}x{max(64, h // 4)}:r={fps}:d={dur}",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out)],
+                capture_output=True, timeout=15,
+            )
+            if p.returncode == 0 and out.is_file():
+                return out.read_bytes(), "video/mp4"
+
+    def box(tag: bytes, payload: bytes) -> bytes:
+        return struct.pack(">I", 8 + len(payload)) + tag + payload
+
+    ftyp = box(b"ftyp", b"isom\x00\x00\x02\x00isomiso2mp41")
+    mdat = box(b"mdat", b"\x00\x00\x00\x00")
+    mvhd = box(b"mvhd", struct.pack(">IIIIII", 0, 0, 0, 1000, int(max(1, seconds) * 1000), 0x00010000) + b"\x01\x00" + b"\x00" * 70 + struct.pack(">I", 2))
+    moov = box(b"moov", mvhd)
+    return ftyp + mdat + moov, "video/mp4"
+
+
+def build_video(r: Runner, sizes: list[str]) -> None:
+    @r.app.post("/v1/videos")
+    async def video(request: Request):
+        body = await request.json()
+        size = body.get("size") or sizes[0]
+        if size not in sizes:
+            return JSONResponse({"error": {"message": f"size '{size}' is not warmed up; available: "
+                                                      f"{', '.join(sizes)}", "type": "invalid_request_error",
+                                           "param": "size"}}, status_code=400)
+        w, h = (int(x) for x in size.split("x"))
+        frames = int(body.get("frames") or 121)
+        fps = int(body.get("fps") or 24)
+        extra = body.get("extra") or {}
+        seed = int(extra.get("seed", body.get("seed", 0)) or 0)
+        task = str(body.get("task") or body.get("mode") or "t2v")
+        prompt = body.get("prompt") or f"fake {task} clip"
+        await asyncio.sleep(0.6 * speed())
+        dur = round(frames / max(1, fps), 2)
+        clip_bytes, mime = await asyncio.to_thread(_minimal_mp4_bytes, w, h, dur, fps)
+        poster = placeholder_png(w // 4, h // 4, f"[{task}] {prompt}", seed)
+        r.metrics["videos"] = r.metrics.get("videos", 0) + 1
+        return {
+            "b64_data": base64.b64encode(clip_bytes).decode(),
+            "poster_b64": base64.b64encode(poster).decode(),
+            "mime_type": mime,
+            "ext": "mp4",
+            "width": w,
+            "height": h,
+            "frames": frames,
+            "fps": fps,
+            "duration_s": dur,
+            "seed": seed,
+            "task": task,
+            "ai_generated": True,
+            "fake": True,
+        }
+
+
+# ------------------------------------------------------------------------------------------------ music
+def music_wav(seconds: float, rate: int = 32000, seed: int = 0) -> bytes:
+    """Synthesize a clean multi-note arpeggio WAV in pure Python (playable in every browser)."""
+    secs = max(1.0, min(seconds, 12.0))
+    n = int(secs * rate)
+    notes = [261.63, 329.63, 392.00, 523.25]  # C4 E4 G4 C5
+    step_n = max(1, int(0.35 * rate))
+    frames = bytearray()
+    for i in range(n):
+        idx = ((i // step_n) + abs(seed)) % len(notes)
+        freq = notes[idx]
+        env = min(1.0, (i % step_n) / 400, (step_n - (i % step_n)) / 400, (n - i) / 800)
+        val = int(5000 * env * (0.7 * math.sin(2 * math.pi * freq * i / rate)
+                                + 0.3 * math.sin(2 * math.pi * (freq * 0.5) * i / rate)))
+        frames.extend(struct.pack("<hh", val, val))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(bytes(frames))
+    return buf.getvalue()
+
+
+def build_music(r: Runner) -> None:
+    @r.app.post("/v1/audio/music")
+    async def music(request: Request):
+        body = await request.json()
+        extra = body.get("extra") or {}
+        seed = int(extra.get("seed", body.get("seed", 0)) or 0)
+        req_dur = float(body.get("duration_s") or body.get("length_s") or 6.0)
+        await asyncio.sleep(0.5 * speed())
+        wav = music_wav(min(req_dur, 8.0), rate=32000, seed=seed)
+        r.metrics["songs"] = r.metrics.get("songs", 0) + 1
+        return {
+            "b64_data": base64.b64encode(wav).decode(),
+            "mime_type": "audio/wav",
+            "ext": "wav",
+            "duration_s": round(min(req_dur, 8.0), 2),
+            "sample_rate": 32000,
+            "channels": 2,
+            "seed": seed,
+            "ai_generated": True,
+            "fake": True,
+        }
+
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--modality", required=True, choices=["chat", "tts", "stt", "image"])
+    ap.add_argument("--modality", required=True, choices=["chat", "tts", "stt", "image", "video", "music"])
     ap.add_argument("--name", default=os.environ.get("MOATGATE_PLUGIN_ID", "fake"))
-    ap.add_argument("--sizes", default="1024x1024,1920x1088")
+    ap.add_argument("--sizes", default="1024x1024,1920x1088,1376x768,832x480,1280x704,1280x720")
     a = ap.parse_args(argv)
     names = [n for n in os.environ.get("MOATGATE_MODEL_NAMES", a.name).split(",") if n]
     r = Runner(a.name, close_marker=os.environ.get("MOATGATE_CLOSE_MARKER_TEXT", "MOATGATE_CLOSED"))
@@ -280,8 +421,12 @@ def main(argv: list[str] | None = None) -> None:
         build_tts(r)
     elif a.modality == "stt":
         build_stt(r)
-    else:
+    elif a.modality == "image":
         build_image(r, a.sizes.split(","))
+    elif a.modality == "video":
+        build_video(r, a.sizes.split(","))
+    else:
+        build_music(r)
     cpu = a.modality == "stt"
     r.on_close(lambda: r.log("closing device" if not cpu else "closing"))
     r.run(lambda rr: fake_load(rr, open_s=0.3 if cpu else 1.0, cache_s=0 if cpu else 3.0))

@@ -43,12 +43,14 @@ const FIT: Record<string, [string, string]> = {
 
 export default function Plugins({ state, reloadState }: { state: StateInfo; reloadState: () => void }) {
   const [q, setQ] = useState("");
+  const [modFilter, setModFilter] = useState("");
   const [fitsOnly, setFitsOnly] = useState(true);
-  const store = usePoll<StoreResp>(`/api/store?fits_only=${fitsOnly}&q=${encodeURIComponent(q)}`, 0);
+  const store = usePoll<StoreResp>(`/api/store?fits_only=${fitsOnly}&q=${encodeURIComponent(q)}${modFilter ? `&modality=${encodeURIComponent(modFilter)}` : ""}`, 0);
   const all = usePoll<StoreResp>("/api/store", 0);
   const matrix = usePoll<{ data: { id: string; name: string; columns: Record<string, { status: string; reasons?: string[] }> }[] }>("/api/store/matrix", 0);
   const updates = usePoll<UpdatesResp>("/api/updates", 2000);
   const [review, setReview] = useState<string | null>(null);
+  const [versionsByPid, setVersionsByPid] = useState<Record<string, string[]>>({});
   const [err, setErr] = useState<string | null>(null);
   const idx = store.data?.index.official;
   const u = updates.data;
@@ -126,15 +128,39 @@ export default function Plugins({ state, reloadState }: { state: StateInfo; relo
                       <span className="small muted">up to date</span>
                     )}
                     {p.source === "installed" && (
-                      <button className="btn btn-small btn-danger" onClick={() => {
-                        if (!window.confirm(`Remove ${p.id}? Only the code is removed; caches and weights stay unless you tick them next.`)) return;
-                        const caches = window.confirm("Also delete its tensor caches?");
-                        const weights = window.confirm("Also delete weights no other plugin uses?");
-                        api(`/api/plugins/${p.id}?caches=${caches}&weights=${weights}`, { method: "DELETE" }).then(reloadState).catch((x) => setErr(x.message));
-                      }}>Remove</button>
+                      <>
+                        <button
+                          className="btn btn-small"
+                          onClick={() => api<{ installed: string[] }>(`/api/plugins/${p.id}/versions`).then((v) => setVersionsByPid((m) => ({ ...m, [p.id]: v.installed }))).catch((x) => setErr(x.message))}
+                        >
+                          Versions
+                        </button>
+                        <button className="btn btn-small btn-danger" onClick={() => {
+                          if (!window.confirm(`Remove ${p.id}? Only the code is removed; caches and weights stay unless you tick them next.`)) return;
+                          const caches = window.confirm("Also delete its tensor caches?");
+                          const weights = window.confirm("Also delete weights no other plugin uses?");
+                          api(`/api/plugins/${p.id}?caches=${caches}&weights=${weights}`, { method: "DELETE" }).then(reloadState).catch((x) => setErr(x.message));
+                        }}>Remove</button>
+                      </>
                     )}
                   </div>
                 </div>
+                {versionsByPid[p.id] && versionsByPid[p.id].length > 1 && (
+                  <div className="row small" style={{ marginTop: 8 }}>
+                    <span className="muted">Installed versions:</span>
+                    {versionsByPid[p.id].map((v) => (
+                      <button
+                        key={v}
+                        className={`chip ${v === p.version ? "on" : ""}`}
+                        style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                        disabled={v === p.version}
+                        onClick={() => api(`/api/plugins/${p.id}/rollback`, { body: { version: v } }).then(() => { reloadState(); setVersionsByPid({}); }).catch((x) => setErr(x.message))}
+                      >
+                        {v === p.version ? `${v} (active)` : `Roll back to ${v}`}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             );
           })}
@@ -149,10 +175,21 @@ export default function Plugins({ state, reloadState }: { state: StateInfo; relo
           <div className="row">
             <button className="btn btn-small" onClick={() => api("/api/store/refresh", { method: "POST" }).then(() => { store.reload(); all.reload(); matrix.reload(); })}>Check the index</button>
           </div>
-          <label className="field">
-            Search the index
-            <input type="search" placeholder="model, type or maintainer" value={q} onChange={(e) => setQ(e.target.value)} />
-          </label>
+          <div className="row">
+            <label className="field grow">
+              Search the index
+              <input type="search" placeholder="model, type or maintainer" value={q} onChange={(e) => setQ(e.target.value)} />
+            </label>
+            <label className="field" style={{ width: 140 }}>
+              Modality
+              <select value={modFilter} onChange={(e) => setModFilter(e.target.value)}>
+                <option value="">All</option>
+                {["chat", "image", "video", "music", "tts", "stt"].map((m) => (
+                  <option key={m} value={m}>{MODALITY_LABEL[m] ?? m}</option>
+                ))}
+              </select>
+            </label>
+          </div>
           <label className="check"><input type="checkbox" checked={fitsOnly} onChange={(e) => setFitsOnly(e.target.checked)} /><span>Only what fits this box</span></label>
           {(store.data?.data ?? []).map((e) => {
             const [cls, label] = FIT[e.fit.status] ?? ["", e.fit.status];
@@ -188,12 +225,12 @@ export default function Plugins({ state, reloadState }: { state: StateInfo; relo
         <h2>What runs on my box?</h2>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Plugin</th><th>CPU</th><th>1 card</th><th>2 cards</th><th>4 cards</th></tr></thead>
+            <thead><tr><th>Plugin</th><th>CPU</th><th>1 card</th><th>2 cards</th><th>3 cards</th><th>4 cards</th></tr></thead>
             <tbody>
               {(matrix.data?.data ?? []).map((r) => (
                 <tr key={r.id}>
                   <td>{r.name}</td>
-                  {["0", "1", "2", "4"].map((c) => {
+                  {["0", "1", "2", "3", "4"].map((c) => {
                     const cell = r.columns[c];
                     const [cls, label] = FIT[cell?.status] ?? ["muted", cell?.status === "n/a" ? "–" : cell?.status ?? "–"];
                     return <td key={c} className={`small ${cls}`} title={cell?.reasons?.join("; ")}>{label}</td>;

@@ -11,7 +11,7 @@ interface Weight {
   gated: boolean;
   plugins: string[];
   modality: string;
-  plugin_licence: { spdx: string; summary: string; restrictions: string[] };
+  plugin_licence: { spdx: string; summary: string; restrictions: string[]; osi?: boolean | null; attribution?: string | null; ai_disclosure?: boolean };
   state: string;
   progress: number;
   error: string | null;
@@ -37,6 +37,7 @@ const FILTERS: [string, string[] | null][] = [
   ["All", null],
   ["Chat & code", ["chat"]],
   ["Speech", ["tts", "stt"]],
+  ["Music", ["music"]],
   ["Image", ["image"]],
   ["Video", ["video"]],
 ];
@@ -176,6 +177,11 @@ export default function Models({ state }: { state: StateInfo }) {
               <div className="note info">
                 <div className="col" style={{ gap: 6 }}>
                   <span>Licence: <strong>{w.licence}</strong>{w.plugin_licence.summary ? ` · ${w.plugin_licence.summary}` : ""}</span>
+                  <div className="row" style={{ gap: 6 }}>
+                    {w.plugin_licence.osi === false && <span className="badge amber">non-OSI: explicit acceptance required</span>}
+                    {w.plugin_licence.ai_disclosure && <span className="badge">AI disclosure required on outputs</span>}
+                    {w.plugin_licence.attribution && <span className="badge teal">Attribution: {w.plugin_licence.attribution}</span>}
+                  </div>
                   {w.plugin_licence.restrictions.map((r) => <span key={r}>• {r}</span>)}
                   <span className="tiny">Summary, not legal advice: read the model card of this exact revision.</span>
                 </div>

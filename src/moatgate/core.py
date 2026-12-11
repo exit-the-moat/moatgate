@@ -33,6 +33,8 @@ class Core:
         self.controller = Controller(settings, db, self.registry, self.supervisor, self.inventory,
                                      self.downloads.weights_ready)
         self.gateway = None
+        from .gateway.jobs import JobManager
+        self.jobs = JobManager(self)
         from .store.plugin_store import PluginStore
         from .store.updater import Updater
         self.store = PluginStore(settings, db, self.registry, self.supervisor, self)
@@ -66,6 +68,7 @@ class Core:
     async def shutdown(self) -> None:
         """SIGTERM handling like a plan switch: drain, stop every runner cleanly, then exit (plan section 7c)."""
         await self.controller.stop_all("shutdown")
+        await self.jobs.shutdown()
         await self.downloads.shutdown()
         if self.gateway:
             await self.gateway.aclose()

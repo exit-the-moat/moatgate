@@ -7,7 +7,7 @@ import logging
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import __version__
 from .auth import AuthStore
@@ -59,6 +59,28 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "version": core.updater.version, "fake": settings.fake, "plugin_api": core.plugin_api,
                 "switching": core.controller.busy if core.controller else False, "links": settings.links}
 
+    @app.get("/metrics", include_in_schema=False)
+    async def prometheus_metrics():
+        core = app.state.core
+        inv = core.inventory()
+        lines = [
+            "# HELP moatgate_cards_total Number of cards in inventory",
+            "# TYPE moatgate_cards_total gauge",
+            f"moatgate_cards_total {len(inv.cards)}",
+            "# HELP moatgate_instances_total Number of active runner instances",
+            "# TYPE moatgate_instances_total gauge",
+            f"moatgate_instances_total {len(core.controller.actual)}",
+        ]
+        for i in core.controller.actual.values():
+            lbl = i.key.replace('"', '\\"')
+            lines.append(f'moatgate_instance_ready{{instance="{lbl}",modality="{i.plugin.manifest.modality}"}} '
+                         f'{1 if i.state == "ready" else 0}')
+            lines.append(f'moatgate_instance_inflight{{instance="{lbl}"}} {i.inflight}')
+            lines.append(f'moatgate_instance_waiting{{instance="{lbl}"}} {i.waiting}')
+        for row in core.db.all("SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"):
+            lines.append(f'moatgate_jobs_total{{kind="{row["kind"]}",status="{row["status"]}"}} {row["n"]}')
+        return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
+
     from .api import session
     app.include_router(session.router)
     app.state.core.mount(app)
@@ -68,7 +90,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/{path:path}", include_in_schema=False)
     async def spa(path: str):
-        if path.startswith(("api/", "v1/", "openai/", "anthropic/", "outputs/")):
+        if path.startswith(("api/", "v1/", "openai/", "anthropic/", "outputs/")) or path == "metrics":
             return JSONResponse({"detail": "not found"}, status_code=404)
         f = (static / path).resolve()
         if path and f.is_file() and static.resolve() in f.parents:

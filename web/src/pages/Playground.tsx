@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
-import { api, apiRaw, sseLines, StateInfo } from "../api";
+import { useEffect, useRef, useState } from "react";
+import { api, apiRaw, fmtTime, JobInfo, sseLines, StateInfo } from "../api";
 import { usePoll } from "../App";
 
-type Tab = "chat" | "speak" | "transcribe" | "image";
+type Tab = "chat" | "speak" | "transcribe" | "image" | "video" | "music";
 
 interface Msg {
   role: "user" | "assistant";
@@ -34,18 +34,34 @@ export default function Playground({ state }: { state: StateInfo }) {
       <header className="page-head">
         <h1>Playground</h1>
         <div className="tabs" role="tablist" aria-label="Mode">
-          {([["chat", "Chat & code"], ["speak", "Speak"], ["transcribe", "Transcribe"], ["image", "Image"]] as [Tab, string][]).map(([id, label]) => (
+          {([
+            ["chat", "Chat & code"],
+            ["speak", "Speak"],
+            ["transcribe", "Transcribe"],
+            ["image", "Image"],
+            ["video", "Video"],
+            ["music", "Music"],
+          ] as [Tab, string][]).map(([id, label]) => (
             <button key={id} role="tab" className="tab" aria-selected={tab === id} onClick={() => setTab(id)}>{label}</button>
           ))}
-          <button role="tab" className="tab" aria-selected={false} disabled>Video · later</button>
         </div>
       </header>
       {tab === "chat" && <Chat state={state} />}
       {tab === "speak" && <Speak state={state} />}
       {tab === "transcribe" && <Transcribe state={state} />}
       {tab === "image" && <ImageGen state={state} />}
+      {tab === "video" && <VideoGen state={state} />}
+      {tab === "music" && <MusicGen state={state} />}
     </>
   );
+}
+
+function useAutoModel(models: ReturnType<typeof modelsOf>, value: string, setValue: (v: string) => void) {
+  useEffect(() => {
+    if (models.length && (!value || !models.some((m) => m.name === value))) {
+      setValue(models[0].name);
+    }
+  }, [models, value, setValue]);
 }
 
 function ModelSelect({ models, value, onChange }: { models: ReturnType<typeof modelsOf>; value: string; onChange: (v: string) => void }) {
@@ -63,6 +79,7 @@ function ModelSelect({ models, value, onChange }: { models: ReturnType<typeof mo
 function Chat({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "chat");
   const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [system, setSystem] = useState("You are a helpful coding assistant.");
@@ -275,6 +292,8 @@ function Speak({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "tts");
   const voices = usePoll<{ data: { id: string; name: string }[] }>("/api/voices", 0);
   const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
+  const plugin = state.plugins.find((p) => p.model_names.includes(model));
   const [text, setText] = useState("Big tech digs moats so you can't leave. Let's see whether we can climb out.");
   const [voice, setVoice] = useState("none");
   const [audio, setAudio] = useState<string | null>(null);
@@ -283,6 +302,12 @@ function Speak({ state }: { state: StateInfo }) {
   const [busy, setBusy] = useState(false);
   return (
     <div className="panel">
+      {plugin?.licence.attribution && (
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <span className="badge teal">{plugin.licence.attribution}</span>
+          {plugin.licence.ai_disclosure && <span className="badge">AI-generated audio</span>}
+        </div>
+      )}
       <div className="row" style={{ alignItems: "flex-end" }}>
         <ModelSelect models={models} value={model} onChange={setModel} />
         <label className="field" style={{ minWidth: 200 }}>
@@ -331,6 +356,7 @@ function Speak({ state }: { state: StateInfo }) {
 function Transcribe({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "stt");
   const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
   const [fmt, setFmt] = useState("text");
   const [file, setFile] = useState<File | null>(null);
   const [out, setOut] = useState("");
@@ -379,6 +405,11 @@ function Transcribe({ state }: { state: StateInfo }) {
 function ImageGen({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "image");
   const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
+  const plugin = state.plugins.find((p) => p.model_names.includes(model));
+  const supportsEdit = plugin?.api.includes("POST /v1/images/edits") ?? false;
+  const [editMode, setEditMode] = useState(false);
+  const [refFiles, setRefFiles] = useState<File[]>([]);
   const [prompt, setPrompt] = useState("A moatgate over a glowing teal moat at sunrise, circuit-board castle");
   const [size, setSize] = useState("1024x1024");
   const [seed, setSeed] = useState(0);
@@ -391,9 +422,14 @@ function ImageGen({ state }: { state: StateInfo }) {
     <div className="panel">
       <div className="row" style={{ alignItems: "flex-end" }}>
         <ModelSelect models={models} value={model} onChange={setModel} />
-        <label className="field" style={{ width: 160 }}>
+        <label className="field" style={{ width: 170 }}>
           Size
-          <input type="text" value={size} onChange={(e) => setSize(e.target.value)} />
+          <input type="text" list="mg-img-sizes" value={size} onChange={(e) => setSize(e.target.value)} />
+          <datalist id="mg-img-sizes">
+            <option value="1024x1024" />
+            <option value="1920x1088" />
+            <option value="1376x768" />
+          </datalist>
         </label>
         <label className="field" style={{ width: 120 }}>
           Seed
@@ -404,6 +440,17 @@ function ImageGen({ state }: { state: StateInfo }) {
           <input type="number" min={1} max={8} value={n} onChange={(e) => setN(Math.min(8, Math.max(1, +e.target.value)))} />
         </label>
       </div>
+      {supportsEdit && (
+        <div className="row">
+          <label className="check">
+            <input type="checkbox" checked={editMode} onChange={(e) => setEditMode(e.target.checked)} />
+            <span>Image edit mode (reference image(s))</span>
+          </label>
+          {editMode && (
+            <input type="file" accept="image/*" multiple onChange={(e) => setRefFiles(Array.from(e.target.files ?? []))} aria-label="Reference images" />
+          )}
+        </div>
+      )}
       <label className="field">
         Prompt
         <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
@@ -411,13 +458,26 @@ function ImageGen({ state }: { state: StateInfo }) {
       <div className="row">
         <button
           className="btn btn-primary"
-          disabled={busy || !model}
+          disabled={busy || !model || (editMode && refFiles.length === 0)}
           onClick={async () => {
             setErr(null);
             setBusy(true);
             const t0 = performance.now();
             try {
-              const r = await api<{ data: { b64_json: string }[] }>("/v1/images/generations", { body: { model, prompt, size, n, response_format: "b64_json", extra: { seed } } });
+              let r: { data: { b64_json: string }[] };
+              if (editMode && supportsEdit) {
+                const fd = new FormData();
+                fd.append("model", model);
+                fd.append("prompt", prompt);
+                fd.append("size", size);
+                fd.append("n", String(n));
+                fd.append("response_format", "b64_json");
+                fd.append("extra", JSON.stringify({ seed }));
+                for (const f of refFiles) fd.append("image", f);
+                r = await api("/v1/images/edits", { form: fd });
+              } else {
+                r = await api<{ data: { b64_json: string }[] }>("/v1/images/generations", { body: { model, prompt, size, n, response_format: "b64_json", extra: { seed } } });
+              }
               setImgs(r.data.map((d) => `data:image/png;base64,${d.b64_json}`));
               setTook(`${((performance.now() - t0) / 1000).toFixed(1)} s for ${r.data.length} image(s), measured in this browser`);
             } catch (e) {
@@ -427,12 +487,262 @@ function ImageGen({ state }: { state: StateInfo }) {
             }
           }}
         >
-          {busy ? "Generating…" : "Generate"}
+          {busy ? "Generating…" : editMode ? "Edit image" : "Generate"}
         </button>
         {took && <span className="small muted mono">{took}</span>}
+        <span className="badge" style={{ marginLeft: "auto" }}>AI-generated</span>
       </div>
       {err && <div className="note error">{err}</div>}
       <div className="images">{imgs.map((src, i) => <img key={i} src={src} alt={`Generated image ${i + 1}: ${prompt}`} />)}</div>
+    </div>
+  );
+}
+
+function VideoGen({ state }: { state: StateInfo }) {
+  const models = modelsOf(state, "video");
+  const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
+  const jobs = usePoll<{ data: JobInfo[] }>("/v1/videos?limit=20", 1500);
+  const [task, setTask] = useState<"t2v" | "i2v" | "upscale">("t2v");
+  const [prompt, setPrompt] = useState("Camera gliding over a glowing teal moat toward a circuit-board castle at dawn");
+  const [size, setSize] = useState("1280x704");
+  const [frames, setFrames] = useState(121);
+  const [fps, setFps] = useState(24);
+  const [seed, setSeed] = useState(42);
+  const [file, setFile] = useState<File | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (model.includes("seedvr2")) setTask("upscale");
+    else if (model.includes("i2v") || model.includes("distill")) setTask("i2v");
+    else if (task === "upscale") setTask("t2v");
+  }, [model]);
+
+  async function submit() {
+    setErr(null);
+    setBusy(true);
+    try {
+      if (file) {
+        const fd = new FormData();
+        fd.append("model", model);
+        fd.append("task", task);
+        fd.append("prompt", prompt);
+        fd.append("size", size);
+        fd.append("frames", String(frames));
+        fd.append("fps", String(fps));
+        fd.append("seed", String(seed));
+        fd.append(task === "upscale" ? "input_video" : "image", file);
+        await api("/v1/videos", { form: fd });
+      } else {
+        await api("/v1/videos", { body: { model, task, prompt, size, frames, fps, seed } });
+      }
+      jobs.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const list = jobs.data?.data ?? [];
+  return (
+    <div className="col" style={{ gap: 16 }}>
+      <div className="panel">
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <ModelSelect models={models} value={model} onChange={setModel} />
+          <label className="field" style={{ width: 160 }}>
+            Task
+            <select value={task} onChange={(e) => setTask(e.target.value as any)}>
+              <option value="t2v">Text to video</option>
+              <option value="i2v">Image to video</option>
+              <option value="upscale">Video upscale</option>
+            </select>
+          </label>
+          <label className="field" style={{ width: 150 }}>
+            Resolution
+            <select value={size} onChange={(e) => setSize(e.target.value)}>
+              <option value="832x480">480p (832x480)</option>
+              <option value="1280x704">720p (1280x704)</option>
+              <option value="1280x720">720p (1280x720)</option>
+              <option value="1920x1088">1080p (1920x1088)</option>
+            </select>
+          </label>
+          <label className="field" style={{ width: 100 }}>
+            Frames
+            <input type="number" min={17} max={633} value={frames} onChange={(e) => setFrames(Math.max(1, +e.target.value))} />
+          </label>
+          <label className="field" style={{ width: 90 }}>
+            FPS
+            <input type="number" min={8} max={60} value={fps} onChange={(e) => setFps(Math.max(1, +e.target.value))} />
+          </label>
+          <label className="field" style={{ width: 100 }}>
+            Seed
+            <input type="number" value={seed} onChange={(e) => setSeed(+e.target.value)} />
+          </label>
+        </div>
+        {task !== "t2v" && (
+          <label className="field">
+            {task === "upscale" ? "Input video (MP4/WebM)" : "Start still image (PNG/JPEG)"}
+            <input type="file" accept={task === "upscale" ? "video/*" : "image/*"} onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
+          </label>
+        )}
+        {task !== "upscale" && (
+          <label className="field">
+            Prompt
+            <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+          </label>
+        )}
+        <div className="row">
+          <button className="btn btn-primary" disabled={busy || !model} onClick={submit}>
+            {busy ? "Submitting…" : task === "upscale" ? "Submit upscale job" : "Generate video"}
+          </button>
+          <span className="tiny muted">Video jobs run asynchronously on the loaded card instance. Every generated clip carries an AI-generated disclosure.</span>
+        </div>
+        {err && <div className="note error">{err}</div>}
+      </div>
+
+      {list.length > 0 && (
+        <section className="col" aria-label="Video jobs">
+          <h2>Recent video jobs</h2>
+          {list.map((j) => (
+            <div key={j.id} className="panel">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <div className="row">
+                  <strong className="mono">{j.id}</strong>
+                  <span className="badge">{j.model}</span>
+                  <span className={`badge ${j.status === "completed" ? "teal" : j.status === "failed" ? "red" : "amber"}`}>{j.status}</span>
+                  <span className="badge">AI-generated</span>
+                </div>
+                <div className="row">
+                  <span className="tiny muted">{fmtTime(j.created)}</span>
+                  <button className="btn btn-small btn-danger" onClick={() => api(`/v1/videos/${j.id}`, { method: "DELETE" }).then(jobs.reload)}>
+                    {j.status === "running" || j.status === "queued" ? "Cancel" : "Delete"}
+                  </button>
+                </div>
+              </div>
+              {(j.status === "queued" || j.status === "running") && (
+                <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+              )}
+              {j.error && <div className="note error">{j.error}</div>}
+              {j.result && (
+                <div className="col" style={{ gap: 8 }}>
+                  <video controls poster={j.result.poster_url} src={j.result.url} style={{ maxWidth: 640, width: "100%", borderRadius: 10, border: "1px solid var(--line)" }} />
+                  <div className="row small muted mono">
+                    <span>{j.result.width}×{j.result.height} · {j.result.frames} frames @ {j.result.fps} fps ({j.result.duration_s} s)</span>
+                    <a href={j.result.url} download>Download MP4</a>
+                    {j.result.poster_url && <a href={j.result.poster_url} target="_blank" rel="noreferrer">Preview frame</a>}
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function MusicGen({ state }: { state: StateInfo }) {
+  const models = modelsOf(state, "music");
+  const [model, setModel] = useState(models[0]?.name ?? "");
+  useAutoModel(models, model, setModel);
+  const plugin = state.plugins.find((p) => p.model_names.includes(model));
+  const jobs = usePoll<{ data: JobInfo[] }>("/v1/audio/music?limit=20", 1500);
+  const [caption, setCaption] = useState("driving synth-rock, bright lead guitar, steady drums, 120 bpm, English vocals");
+  const [lyrics, setLyrics] = useState("[Verse]\nDigging out beyond the moat tonight\nCircuit traces glowing teal and bright\n[Chorus]\nLeave the lock-in far behind");
+  const [duration, setDuration] = useState(30);
+  const [seed, setSeed] = useState(11);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function submit() {
+    setErr(null);
+    setBusy(true);
+    try {
+      await api("/v1/audio/music", { body: { model, caption, lyrics, duration_s: duration, seed } });
+      jobs.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const list = jobs.data?.data ?? [];
+  return (
+    <div className="col" style={{ gap: 16 }}>
+      <div className="panel">
+        {plugin?.licence.attribution && (
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="badge teal">{plugin.licence.attribution}</span>
+            <span className="badge">AI-generated music</span>
+          </div>
+        )}
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <ModelSelect models={models} value={model} onChange={setModel} />
+          <label className="field" style={{ width: 130 }}>
+            Duration (s)
+            <input type="number" min={5} max={300} value={duration} onChange={(e) => setDuration(Math.max(5, +e.target.value))} />
+          </label>
+          <label className="field" style={{ width: 110 }}>
+            Seed
+            <input type="number" value={seed} onChange={(e) => setSeed(+e.target.value)} />
+          </label>
+        </div>
+        <label className="field">
+          Style / caption
+          <input type="text" value={caption} onChange={(e) => setCaption(e.target.value)} />
+        </label>
+        <label className="field">
+          Lyrics
+          <textarea rows={5} value={lyrics} onChange={(e) => setLyrics(e.target.value)} />
+        </label>
+        <div className="row">
+          <button className="btn btn-primary" disabled={busy || !model} onClick={submit}>
+            {busy ? "Submitting…" : "Generate song"}
+          </button>
+          <span className="tiny muted">Songs run asynchronously as a job and output 32 kHz stereo WAV.</span>
+        </div>
+        {err && <div className="note error">{err}</div>}
+      </div>
+
+      {list.length > 0 && (
+        <section className="col" aria-label="Music jobs">
+          <h2>Recent music jobs</h2>
+          {list.map((j) => (
+            <div key={j.id} className="panel">
+              <div className="row" style={{ justifyContent: "space-between" }}>
+                <div className="row">
+                  <strong className="mono">{j.id}</strong>
+                  <span className="badge">{j.model}</span>
+                  <span className={`badge ${j.status === "completed" ? "teal" : j.status === "failed" ? "red" : "amber"}`}>{j.status}</span>
+                  <span className="badge">AI-generated</span>
+                </div>
+                <div className="row">
+                  <span className="tiny muted">{fmtTime(j.created)}</span>
+                  <button className="btn btn-small btn-danger" onClick={() => api(`/v1/audio/music/${j.id}`, { method: "DELETE" }).then(jobs.reload)}>
+                    {j.status === "running" || j.status === "queued" ? "Cancel" : "Delete"}
+                  </button>
+                </div>
+              </div>
+              {(j.status === "queued" || j.status === "running") && (
+                <div className="progress amber"><div style={{ width: `${Math.max(10, j.progress * 100)}%` }} /></div>
+              )}
+              {j.error && <div className="note error">{j.error}</div>}
+              {j.result && (
+                <div className="col" style={{ gap: 8 }}>
+                  <audio controls src={j.result.url} style={{ width: "100%" }} />
+                  <div className="row small muted mono">
+                    <span>{j.result.duration_s} s · {j.result.sample_rate ?? 32000} Hz</span>
+                    <a href={j.result.url} download>Download WAV</a>
+                  </div>
+                </div>
+              )}
+            </div>
+          ))}
+        </section>
+      )}
     </div>
   );
 }

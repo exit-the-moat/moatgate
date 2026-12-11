@@ -337,14 +337,30 @@ async def set_model_settings(name: str, body: ModelSettings, request: Request, p
 
 @router.get("/telemetry")
 async def telemetry(request: Request, p: Principal = Depends(require_admin)):
-    """Fake telemetry in fake mode; TODO(phase 2): tt-kmd hwmon sysfs / slow tt-smi sampling, runner metrics."""
+    """Telemetry snapshot: card state/hwmon sensors (no invented fake numbers), host stats, and runner metrics."""
+    from ..control.inventory import _read_hwmon_sensors
     c = core(request)
     inv = c.inventory()
     now = time.time()
+    hwmon = [] if c.settings.fake else _read_hwmon_sensors()
     cards = []
-    for card in inv.cards:
+    for idx, card in enumerate(inv.cards):
         busy = any(card.index in i.cards for i in c.controller.actual.values())
-        cards.append({"index": card.index, "temp_c": None, "power_w": None, "busy": busy,
-                      "note": "fake mode: no sensor values" if c.settings.fake else "sampling not implemented yet"})
-    return {"ts": now, "cards": cards, "instances": [
-        {"key": i.key, "inflight": i.inflight, "waiting": i.waiting} for i in c.controller.actual.values()]}
+        hm = hwmon[idx] if idx < len(hwmon) else {}
+        temp_c = None if c.settings.fake else (card.temp_c if card.temp_c is not None else hm.get("temp_c"))
+        power_w = None if c.settings.fake else hm.get("power_w")
+        cards.append({"index": card.index, "temp_c": temp_c, "power_w": power_w, "busy": busy,
+                      "note": "fake mode: no sensor values" if c.settings.fake else ("ok" if temp_c is not None else "no hwmon reading")})
+    inst_rows = []
+    for i in c.controller.actual.values():
+        metrics = {}
+        if i.state == "ready" and i.port:
+            try:
+                r = await c.supervisor._http.get(i.base_url + "/metrics", timeout=1.0)
+                if r.status_code == 200:
+                    metrics = r.json()
+            except Exception:  # noqa: BLE001
+                pass
+        inst_rows.append({"key": i.key, "inflight": i.inflight, "waiting": i.waiting, "metrics": metrics})
+    return {"ts": now, "host": {"cpu_threads": inv.host_cpu_threads, "ram_gb": inv.host_ram_gb},
+            "cards": cards, "instances": inst_rows}

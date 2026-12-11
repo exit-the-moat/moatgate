@@ -1,6 +1,7 @@
 """The host helper script's request/result protocol, with its `fake` engine (changes nothing on the host)."""
 
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -10,7 +11,22 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
-bash = shutil.which("bash")
+
+
+def _find_bash() -> str | None:
+    if os.name == "nt":
+        for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(cand).is_file():
+                return cand
+        for p in os.environ.get("PATH", "").split(os.pathsep):
+            b = Path(p) / "bash.exe"
+            if b.is_file() and "system32" not in str(b).lower() and "windowsapps" not in str(b).lower():
+                return str(b)
+        return None
+    return shutil.which("bash")
+
+
+bash = _find_bash()
 
 
 @pytest.mark.skipif(not bash, reason="bash not available")

@@ -92,6 +92,8 @@ class Inventory:
 def _parse_links(spec: str, n: int) -> list[Link]:
     if spec == "auto":
         pairs = {1: [], 2: [(0, 1)], 4: [(0, 1), (2, 3)]}.get(n, [(i, i + 1) for i in range(0, n - 1, 2)])
+    elif spec == "ring":
+        pairs = [(0, 1)] if n == 2 else ([(i, (i + 1) % n) for i in range(n)] if n >= 3 else [])
     elif spec in ("", "none"):
         pairs = []
     else:
@@ -131,21 +133,102 @@ def host_ram_gb() -> float:
     return 0.0
 
 
+def _read_hwmon_sensors() -> list[dict]:
+    """Read real Tenstorrent temperatures/power from Linux /sys/class/hwmon if exposed by tt-kmd."""
+    from pathlib import Path
+    hwmon_root = Path("/sys/class/hwmon")
+    if not hwmon_root.is_dir():
+        return []
+    out = []
+    for d in sorted(hwmon_root.iterdir()):
+        try:
+            name = (d / "name").read_text(encoding="utf-8").strip().lower()
+        except OSError:
+            continue
+        if "tenstorrent" not in name and "blackhole" not in name and "wormhole" not in name:
+            continue
+        entry: dict = {"hwmon": d.name, "name": name}
+        for f, key, scale in (("temp1_input", "temp_c", 1000.0), ("power1_input", "power_w", 1_000_000.0),
+                              ("power1_average", "power_w", 1_000_000.0)):
+            if key in entry:
+                continue
+            p = d / f
+            if p.is_file():
+                try:
+                    entry[key] = round(int(p.read_text().strip()) / scale, 1)
+                except (OSError, ValueError):
+                    pass
+        out.append(entry)
+    return out
+
+
+def _parse_ttsmi_snapshot(raw: str) -> tuple[list[Card], list[Link], str | None]:
+    """Parse ``tt-smi -s`` JSON output into Cards and Links when available."""
+    data = json.loads(raw)
+    devs = data.get("device_info") or data.get("devices") or []
+    cards: list[Card] = []
+    for idx, d in enumerate(devs):
+        bi = d.get("board_info") or d
+        board_raw = str(bi.get("board_type") or bi.get("board") or "unknown").lower()
+        board = "p150a" if "p150" in board_raw else board_raw
+        pcie = str(bi.get("pcie_status") or bi.get("pcie") or "unknown")
+        fw = bi.get("fw_version") or bi.get("firmware") or (d.get("firmwares") or {}).get("fw_bundle_version")
+        tel = d.get("telemetry") or {}
+        temp = tel.get("asic_temperature") or tel.get("temp_c")
+        try:
+            temp_f = float(str(temp).split()[0]) if temp is not None else None
+        except ValueError:
+            temp_f = None
+        dram = P150A_USABLE_DRAM_GB if board == "p150a" else None
+        cards.append(Card(index=int(bi.get("device_id", idx)), board=board, pcie=pcie,
+                          dram_usable_gb=dram, firmware=str(fw) if fw else None, temp_c=temp_f))
+    links: list[Link] = []
+    seen_pairs: set[tuple[int, int]] = set()
+    for c in cards:
+        d = devs[c.index] if c.index < len(devs) else {}
+        for conn in d.get("connected_devices") or d.get("ethernet_links") or []:
+            peer = conn.get("remote_device_id") if isinstance(conn, dict) else None
+            if isinstance(peer, int) and peer != c.index:
+                pair = (min(c.index, peer), max(c.index, peer))
+                if pair not in seen_pairs:
+                    seen_pairs.add(pair)
+                    links.append(Link(pair[0], pair[1]))
+    return cards, links, None
+
+
 def detect_inventory() -> Inventory:
-    """Real hardware. TODO(phase 1a/2, needs cards): read `tt-smi -s` JSON (board id, PCIe, DRAM, firmware) and the
-    link graph; temperatures from tt-kmd hwmon sysfs if the p150a exposes them (plan section 2, telemetry)."""
+    """Real hardware: read ``tt-smi -s`` JSON + hwmon sensors when available, falling back to /dev/tenstorrent."""
+    import subprocess
     ram = host_ram_gb()
     cards: list[Card] = []
-    warnings = []
-    if os.path.isdir("/dev/tenstorrent"):
+    links: list[Link] = []
+    warnings: list[str] = []
+    source = "detected"
+    has_dev = os.path.isdir("/dev/tenstorrent")
+    ttsmi = shutil.which("tt-smi")
+    if has_dev and ttsmi:
+        try:
+            p = subprocess.run([ttsmi, "-s"], capture_output=True, text=True, timeout=15)
+            if p.returncode == 0 and p.stdout.strip():
+                cards, links, err = _parse_ttsmi_snapshot(p.stdout)
+                if err:
+                    warnings.append(err)
+                source = "tt-smi -s"
+        except Exception as e:  # noqa: BLE001
+            warnings.append(f"tt-smi -s failed ({type(e).__name__}); falling back to /dev/tenstorrent")
+    if not cards and has_dev:
         for name in sorted(os.listdir("/dev/tenstorrent")):
             if name.isdigit():
                 cards.append(Card(index=int(name), board="unknown", dram_usable_gb=None))
-        warnings.append("card details and links not read yet (tt-smi reader is a TODO); links assumed absent")
-    elif not shutil.which("tt-smi"):
+        warnings.append("card details and links not read from tt-smi; links assumed absent")
+    elif not cards and not ttsmi:
         warnings.append("no /dev/tenstorrent and no tt-smi: no cards detected")
-    return Inventory(cards=cards, links=[], host_cpu_threads=os.cpu_count() or 1, host_ram_gb=ram,
-                     source="detected", warnings=warnings)
+    hwmon = _read_hwmon_sensors()
+    for c, hm in zip(cards, hwmon):
+        if c.temp_c is None and "temp_c" in hm:
+            c.temp_c = hm["temp_c"]
+    return Inventory(cards=cards, links=links, host_cpu_threads=os.cpu_count() or 1, host_ram_gb=ram,
+                     source=source, warnings=warnings)
 
 
 def apply_override(inv: Inventory, override_json: str | None) -> Inventory:

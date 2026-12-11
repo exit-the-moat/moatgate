@@ -35,7 +35,7 @@ from ..plugins.registry import Plugin
 
 log = logging.getLogger("moatgate.supervisor")
 FAKE_CLOSE_MARKER = "MOATGATE_CLOSED"
-GENERIC_FAKES = {"chat", "tts", "stt", "image"}
+GENERIC_FAKES = {"chat", "tts", "stt", "image", "video", "music"}
 
 
 def instance_key(plugin_id: str, topology: str, cards: list[int]) -> str:

@@ -19,7 +19,10 @@ const ROUTES: [string, string, string][] = [
   ["POST /v1/chat/completions", "chat", "OpenAI"],
   ["POST /v1/audio/speech", "tts", "OpenAI"],
   ["POST /v1/audio/transcriptions", "stt", "OpenAI"],
+  ["POST /v1/audio/music", "music", "Async job"],
   ["POST /v1/images/generations", "image", "OpenAI"],
+  ["POST /v1/images/edits", "image", "OpenAI"],
+  ["POST /v1/videos", "video", "Async job"],
   ["POST /v1/messages", "chat", "Messages API"],
   ["POST /v1/messages/count_tokens", "chat", "Messages API"],
 ];
@@ -198,7 +201,7 @@ function NewKey({ state, onClose, onCreated, created }: { state: StateInfo; onCl
             <label className="check"><input type="checkbox" checked={admin} onChange={(e) => setAdmin(e.target.checked)} /><span>Admin (management API: plans, downloads, keys)</span></label>
             <label className="field">Models (comma-separated, * wildcards; empty = all)<input type="text" value={models} onChange={(e) => setModels(e.target.value)} placeholder="qwen38, whisper-*" /></label>
             <div className="row">
-              {["chat", "tts", "stt", "image"].map((m) => (
+              {["chat", "tts", "stt", "music", "image", "video"].map((m) => (
                 <label key={m} className="check"><input type="checkbox" checked={mods.includes(m)} onChange={(e) => setMods(e.target.checked ? [...mods, m] : mods.filter((x) => x !== m))} /><span>{m}</span></label>
               ))}
               <span className="small muted">(none ticked = all types)</span>

@@ -115,7 +115,7 @@ export interface PluginInfo {
   commit: string | null;
   path: string;
   fake: boolean;
-  licence: { spdx: string; summary: string; restrictions: string[] };
+  licence: { spdx: string; summary: string; restrictions: string[]; osi?: boolean | null; attribution?: string | null; ai_disclosure?: boolean };
   facts: { fact: string; source: string }[];
   topologies: Topology[];
   models: { repo: string; revision: string; size_gb: number | string; licence: string; gated: boolean }[];
@@ -184,6 +184,35 @@ export interface StateInfo {
   plugins: PluginInfo[];
   plugin_errors: { path: string; error: string }[];
 }
+export interface JobInfo {
+  id: string;
+  kind: "video" | "music";
+  model: string;
+  plugin: string;
+  status: "queued" | "running" | "completed" | "failed" | "cancelled";
+  progress: number;
+  detail: string;
+  request: Record<string, any>;
+  result: {
+    url: string;
+    poster_url?: string;
+    mime_type: string;
+    ai_generated?: boolean;
+    duration_s?: number;
+    width?: number;
+    height?: number;
+    frames?: number;
+    fps?: number;
+    sample_rate?: number;
+    seed?: number;
+    task?: string;
+    fake?: boolean;
+  } | null;
+  error: string | null;
+  created: number;
+  updated: number;
+  finished: number | null;
+}
 export interface Validation {
   ok: boolean;
   errors: string[];
@@ -197,6 +226,7 @@ export const MODALITY_LABEL: Record<string, string> = {
   stt: "SPEECH · STT",
   image: "IMAGE",
   video: "VIDEO",
+  music: "MUSIC",
   embed: "EMBEDDINGS",
   rerank: "RERANK",
   classify: "CLASSIFY",
