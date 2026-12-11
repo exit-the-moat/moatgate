@@ -165,8 +165,20 @@ pre.code { margin: 0; background: #000f1f; border: 1px solid var(--line); border
 dl.kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 16px; margin: 0; font-size: 14px; }
 dl.kv dt { color: var(--muted); }
 dl.kv dd { margin: 0; font-family: var(--mono); font-size: 13px; word-break: break-all; }
-.images { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
-.images img { width: 100%; border-radius: 10px; border: 1px solid var(--line); image-rendering: auto; }
+.images { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; }
+.images img { width: 100%; border-radius: 10px; border: 1px solid var(--line); image-rendering: auto; background: #060e18; }
+.dropzone { border: 1.5px dashed var(--line-2); border-radius: 10px; padding: 14px 16px; background: var(--panel-2);
+  display: flex; flex-direction: column; gap: 10px; cursor: pointer; transition: border-color .15s, background .15s; }
+.dropzone.drag { border-color: var(--teal); background: rgba(45, 212, 191, .06); }
+.thumb-row { display: flex; flex-wrap: wrap; gap: 10px; }
+.thumb-card { position: relative; width: 88px; height: 88px; border-radius: 8px; overflow: hidden; border: 1px solid var(--line-2); background: #060e18; }
+.thumb-card img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-card button { position: absolute; top: 3px; right: 3px; width: 22px; height: 22px; min-height: 0; padding: 0; border-radius: 99px;
+  border: 0; background: rgba(6, 14, 24, .82); color: var(--text); font-size: 13px; line-height: 1; cursor: pointer; }
+.gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.gallery-card { background: var(--panel-2); border: 1px solid var(--line); border-radius: 10px; padding: 10px;
+  display: flex; flex-direction: column; gap: 8px; justify-content: space-between; }
+.gallery-card img { width: 100%; aspect-ratio: 16 / 10; object-fit: cover; border-radius: 8px; background: #060e18; cursor: pointer; }
 
 .modal-back { position: fixed; inset: 0; background: rgba(0, 8, 18, .75); display: flex; align-items: flex-start;
   justify-content: center; padding: 40px 16px; overflow-y: auto; z-index: 10; }

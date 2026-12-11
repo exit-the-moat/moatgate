@@ -304,24 +304,25 @@ def _save_image_outputs(data: dict, g: Gateway, base: str, fmt: str, *, model: s
             "created": time.time(),
         }
         stamped = embed_png_provenance(raw, meta)
+        out_id = f"img_{uuid.uuid4().hex[:12]}"
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}-{out_id}.png"
+        out_path = out / name
+        apply_provenance(out_path, raw, "image/png", meta)
+        record_output(
+            g.core.db,
+            out_id=out_id,
+            kind=kind,
+            model=model,
+            prompt=str(meta["prompt"]),
+            path=out_path,
+            mime="image/png",
+            metadata=meta,
+            principal=principal,
+        )
+        d["url"] = f"{base}/outputs/images/{name}"
+        d["output_id"] = out_id
         if fmt == "url":
             d.pop("b64_json", None)
-            out_id = f"img_{uuid.uuid4().hex[:12]}"
-            name = f"{time.strftime('%Y%m%d-%H%M%S')}-{out_id}.png"
-            out_path = out / name
-            apply_provenance(out_path, raw, "image/png", meta)
-            record_output(
-                g.core.db,
-                out_id=out_id,
-                kind=kind,
-                model=model,
-                prompt=str(meta["prompt"]),
-                path=out_path,
-                mime="image/png",
-                metadata=meta,
-                principal=principal,
-            )
-            d["url"] = f"{base}/outputs/images/{name}"
         else:
             d["b64_json"] = base64.b64encode(stamped).decode("ascii")
     return data
@@ -400,13 +401,20 @@ async def _submit_job(kind: str, request: Request, p: Principal):
     if "multipart/form-data" in ct:
         form = await request.form()
         body: dict[str, Any] = {}
+        refs_b64: list[str] = []
         for k, v in form.multi_items():
             if hasattr(v, "read"):
                 raw = await v.read()
-                body[k] = base64.b64encode(raw).decode("ascii")
+                b64 = base64.b64encode(raw).decode("ascii")
+                if k in ("refs", "images", "image[]", "ref", "input_images"):
+                    refs_b64.append(b64)
+                else:
+                    body[k] = b64
             else:
                 body[k] = v
-        for int_key in ("frames", "fps", "seed", "steps"):
+        if refs_b64:
+            body["refs"] = refs_b64
+        for int_key in ("frames", "fps", "seed", "steps", "ref_resolution"):
             if int_key in body and isinstance(body[int_key], str) and body[int_key].lstrip("-").isdigit():
                 body[int_key] = int(body[int_key])
         if "duration_s" in body and isinstance(body["duration_s"], str):

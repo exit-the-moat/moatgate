@@ -104,37 +104,36 @@ async def admin_reset_totp(username: str, request: Request, p: Principal = Depen
 
 def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin",
                                      scopes: dict[str, Any] | None = None) -> None:
-    """Enforce hosted-service notice 428 guardrail when Drama 3 (hosted_service=='notice') is shared beyond admin."""
+    """Enforce hosted-service notice 428 guardrail when any restricted plugin is shared beyond admin."""
     core = getattr(request.app.state, "core", None)
     if not core:
-        return
-    drama = core.registry.get("drama3")
-    if not drama:
         return
     scopes = scopes or {}
     is_shared_scope = target_owner != "admin" or not scopes.get("admin")
     if not is_shared_scope:
         return
-    # Check if models scope excludes drama3 models completely
-    drama_models = set(drama.manifest.model_names)
+    import fnmatch
     allowed_models = scopes.get("models")
     allowed_mods = scopes.get("modalities")
-    if allowed_mods is not None and drama.manifest.modality not in allowed_mods:
-        return
-    if allowed_models is not None:
-        import fnmatch
-        if not any(any(fnmatch.fnmatchcase(dm, pat) for pat in allowed_models) for dm in drama_models):
-            return
-    row = core.db.one("SELECT only_me, operator_terms_accepted FROM licence_notices WHERE plugin_id='drama3'")
-    if row and row["operator_terms_accepted"]:
-        return
-    raise APIError(
-        428,
-        "precondition_required",
-        "Drama 3 carries a hosted-service notice: review and accept operator terms before sharing with other "
-        "users or non-admin API keys (POST /api/licences/drama3/acknowledge).",
-        extra={"plugin": "drama3", "licence": drama.manifest.licence.model_dump()},
-    )
+    for pl in sorted(core.registry.plugins.values(), key=lambda x: x.id):
+        if pl.manifest.licence.hosted_service != "notice":
+            continue
+        if allowed_mods is not None and pl.manifest.modality not in allowed_mods:
+            continue
+        if allowed_models is not None:
+            pl_models = set(pl.manifest.model_names)
+            if not any(any(fnmatch.fnmatchcase(m, pat) for pat in allowed_models) for m in pl_models):
+                continue
+        row = core.db.one("SELECT only_me, operator_terms_accepted FROM licence_notices WHERE plugin_id=?", (pl.id,))
+        if row and row["operator_terms_accepted"]:
+            continue
+        raise APIError(
+            428,
+            "precondition_required",
+            f"{pl.manifest.display_name} carries a hosted-service notice: review and accept operator terms before "
+            f"sharing with other users or non-admin API keys (POST /api/licences/{pl.id}/acknowledge).",
+            extra={"plugin": pl.id, "licence": pl.manifest.licence.model_dump()},
+        )
 
 
 class PasswordBody(BaseModel):

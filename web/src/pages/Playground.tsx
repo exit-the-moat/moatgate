@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { api, apiRaw, ConversationSummary, fmtTime, JobInfo, sseLines, StateInfo } from "../api";
+import { api, apiRaw, ConversationSummary, fmtBytes, fmtTime, JobInfo, OutputItem, sseLines, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 type Tab = "chat" | "speak" | "transcribe" | "image" | "video" | "music";
@@ -19,7 +19,7 @@ function modelsOf(state: StateInfo, modality: string) {
       out.push({
         name: n,
         ready: !!inst,
-        label: `${p.display_name} (${n}) · ${inst ? (inst.cards.length ? `cards ${inst.cards.join("–")}` : "CPU") : "not loaded"}`,
+        label: `${p.display_name} (${n}) · ${inst ? (inst.cards.length ? `cards ${inst.cards.join(", ")}` : "CPU") : "not loaded"}`,
         context: inst?.context ?? null,
       });
     }
@@ -462,98 +462,316 @@ function Transcribe({ state }: { state: StateInfo }) {
   );
 }
 
+const IMG_SIZES: [string, string][] = [
+  ["1024x1024", "1:1 · 1024×1024"],
+  ["1344x768", "16:9 HD · 1344×768"],
+  ["1920x1088", "16:9 FHD · 1920×1088"],
+  ["1344x896", "3:2 · 1344×896"],
+  ["768x1344", "9:16 · 768×1344"],
+];
+
+function FileThumbs({ files, onRemove }: { files: File[]; onRemove: (idx: number) => void }) {
+  const [urls, setUrls] = useState<string[]>([]);
+  useEffect(() => {
+    const next = files.map((f) => URL.createObjectURL(f));
+    setUrls(next);
+    return () => next.forEach((u) => URL.revokeObjectURL(u));
+  }, [files]);
+  if (!files.length) return null;
+  return (
+    <div className="thumb-row">
+      {urls.map((u, idx) => (
+        <div key={idx} className="thumb-card" title={files[idx]?.name}>
+          <img src={u} alt={files[idx]?.name ?? `Ref ${idx + 1}`} />
+          <button type="button" aria-label={`Remove ${files[idx]?.name}`} onClick={() => onRemove(idx)}>×</button>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+async function fetchOutputAsFile(o: OutputItem): Promise<File> {
+  const r = await fetch(o.url, { credentials: "same-origin" });
+  const blob = await r.blob();
+  const ext = o.mime.includes("png") ? "png" : "jpg";
+  return new File([blob], `${o.id}.${ext}`, { type: o.mime || "image/png" });
+}
+
 function ImageGen({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "image");
   const [model, setModel] = useState(models[0]?.name ?? "");
   useAutoModel(models, model, setModel);
   const plugin = state.plugins.find((p) => p.model_names.includes(model));
   const supportsEdit = plugin?.api.includes("POST /v1/images/edits") ?? false;
+  const sel = models.find((m) => m.name === model);
+  const outputs = usePoll<{ data: OutputItem[] }>("/api/outputs?limit=30", 8000);
+  const gallery = (outputs.data?.data ?? []).filter((o) => o.mime.startsWith("image/") && (o.kind === "image" || o.kind === "image_edit"));
+
   const [editMode, setEditMode] = useState(false);
   const [refFiles, setRefFiles] = useState<File[]>([]);
+  const [drag, setDrag] = useState(false);
   const [prompt, setPrompt] = useState("A moatgate over a glowing teal moat at sunrise, circuit-board castle");
   const [size, setSize] = useState("1024x1024");
+  const [steps, setSteps] = useState(40);
+  const [fidelity, setFidelity] = useState<"LoFi" | "HiFi2">("LoFi");
+  const [refRes, setRefRes] = useState(768);
   const [seed, setSeed] = useState(0);
   const [n, setN] = useState(1);
-  const [imgs, setImgs] = useState<string[]>([]);
+  const [imgs, setImgs] = useState<{ src: string; url?: string; seed: number; prompt: string; model: string }[]>([]);
   const [busy, setBusy] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
   const [err, setErr] = useState<string | null>(null);
   const [took, setTook] = useState<string | null>(null);
+  const [lightbox, setLightbox] = useState<{ src: string; url?: string; prompt: string; model: string; seed?: number; meta?: any } | null>(null);
+
+  useEffect(() => {
+    if (!model) return;
+    if (model.includes("turbo")) setSteps(8);
+    else if (model.includes("21")) setSteps(40);
+    else setSteps(28);
+    if (model.includes("edit") && supportsEdit) setEditMode(true);
+  }, [model, supportsEdit]);
+
+  useEffect(() => {
+    if (!busy) { setElapsed(0); return; }
+    const t0 = performance.now();
+    const id = window.setInterval(() => setElapsed((performance.now() - t0) / 1000), 200);
+    return () => window.clearInterval(id);
+  }, [busy]);
+
+  function appendFiles(list: FileList | File[]) {
+    const valid = Array.from(list).filter((f) => f.type.startsWith("image/"));
+    if (valid.length) setRefFiles((prev) => [...prev, ...valid].slice(0, 16));
+  }
+
+  async function useGalleryAsRef(o: OutputItem) {
+    try {
+      const f = await fetchOutputAsFile(o);
+      setRefFiles((prev) => [...prev, f].slice(0, 16));
+      if (supportsEdit) setEditMode(true);
+      setLightbox(null);
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
+
   return (
-    <div className="panel">
-      <div className="row" style={{ alignItems: "flex-end" }}>
-        <ModelSelect models={models} value={model} onChange={setModel} />
-        <label className="field" style={{ width: 170 }}>
-          Size
-          <input type="text" list="mg-img-sizes" value={size} onChange={(e) => setSize(e.target.value)} />
-          <datalist id="mg-img-sizes">
-            <option value="1024x1024" />
-            <option value="1920x1088" />
-            <option value="1376x768" />
-          </datalist>
-        </label>
-        <label className="field" style={{ width: 120 }}>
-          Seed
-          <input type="number" value={seed} onChange={(e) => setSeed(+e.target.value)} />
-        </label>
-        <label className="field" style={{ width: 90 }}>
-          Count
-          <input type="number" min={1} max={8} value={n} onChange={(e) => setN(Math.min(8, Math.max(1, +e.target.value)))} />
-        </label>
-      </div>
-      {supportsEdit && (
-        <div className="row">
-          <label className="check">
-            <input type="checkbox" checked={editMode} onChange={(e) => setEditMode(e.target.checked)} />
-            <span>Image edit mode (reference image(s))</span>
+    <div className="col" style={{ gap: 16 }}>
+      <div className="panel">
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
+          <ModelSelect models={models} value={model} onChange={setModel} />
+          <span className={`small ${sel?.ready ? "teal" : "amber"}`}>{sel?.ready ? "● ready" : "not loaded: apply a plan with it"}</span>
+        </div>
+
+        <div className="row" style={{ gap: 6 }}>
+          {IMG_SIZES.map(([val, lbl]) => (
+            <button key={val} type="button" className={`chip ${size === val ? "on" : ""}`} onClick={() => setSize(val)}>{lbl}</button>
+          ))}
+        </div>
+
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <label className="field" style={{ width: 150 }}>
+            Size (W×H)
+            <input type="text" list="mg-img-sizes" value={size} onChange={(e) => setSize(e.target.value)} />
+            <datalist id="mg-img-sizes">
+              {IMG_SIZES.map(([v]) => <option key={v} value={v} />)}
+            </datalist>
           </label>
-          {editMode && (
-            <input type="file" accept="image/*" multiple onChange={(e) => setRefFiles(Array.from(e.target.files ?? []))} aria-label="Reference images" />
-          )}
+          <label className="field" style={{ width: 170 }}>
+            Steps ({steps})
+            <input type="range" min={4} max={50} value={steps} onChange={(e) => setSteps(+e.target.value)} />
+          </label>
+          <label className="field" style={{ width: 130 }}>
+            Quality
+            <select value={fidelity} onChange={(e) => setFidelity(e.target.value as "LoFi" | "HiFi2")}>
+              <option value="LoFi">Fast · LoFi</option>
+              <option value="HiFi2">High · HiFi2</option>
+            </select>
+          </label>
+          <label className="field" style={{ width: 110 }}>
+            Seed
+            <input type="number" value={seed} onChange={(e) => setSeed(+e.target.value)} />
+          </label>
+          <button type="button" className="btn btn-small" onClick={() => setSeed(Math.floor(Math.random() * 100000))} title="Random seed">Random</button>
+          <label className="field" style={{ width: 80 }}>
+            Count
+            <input type="number" min={1} max={4} value={n} onChange={(e) => setN(Math.min(4, Math.max(1, +e.target.value)))} />
+          </label>
+        </div>
+
+        {supportsEdit && (
+          <div className="col" style={{ gap: 8 }}>
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <label className="check">
+                <input type="checkbox" checked={editMode} onChange={(e) => setEditMode(e.target.checked)} />
+                <span>Reference edit mode (multi-image conditioning)</span>
+              </label>
+              {editMode && (
+                <label className="field" style={{ width: 150 }}>
+                  Ref size
+                  <select value={refRes} onChange={(e) => setRefRes(+e.target.value)}>
+                    <option value={768}>768 px (faster)</option>
+                    <option value={1024}>1024 px (sharpest)</option>
+                  </select>
+                </label>
+              )}
+            </div>
+            {editMode && (
+              <label
+                className={`dropzone ${drag ? "drag" : ""}`}
+                onDragOver={(e) => { e.preventDefault(); setDrag(true); }}
+                onDragLeave={() => setDrag(false)}
+                onDrop={(e) => { e.preventDefault(); setDrag(false); appendFiles(e.dataTransfer.files); }}
+              >
+                <div className="row" style={{ justifyContent: "space-between" }}>
+                  <span className="small">Drop up to 16 reference images here, click to choose files, or pick from the gallery below</span>
+                  {refFiles.length > 0 && (
+                    <button type="button" className="btn btn-small" onClick={(e) => { e.preventDefault(); setRefFiles([]); }}>Clear ({refFiles.length})</button>
+                  )}
+                </div>
+                <input type="file" accept="image/*" multiple style={{ display: "none" }} onChange={(e) => { if (e.target.files) appendFiles(e.target.files); e.target.value = ""; }} />
+                <FileThumbs files={refFiles} onRemove={(idx) => setRefFiles((prev) => prev.filter((_, i) => i !== idx))} />
+              </label>
+            )}
+          </div>
+        )}
+
+        <label className="field">
+          Prompt
+          <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
+        </label>
+
+        <div className="row">
+          <button
+            className="btn btn-primary"
+            disabled={busy || !model || (editMode && refFiles.length === 0)}
+            onClick={async () => {
+              setErr(null);
+              setBusy(true);
+              const t0 = performance.now();
+              try {
+                let r: { data: { b64_json?: string; url?: string }[] };
+                if (editMode && supportsEdit) {
+                  const fd = new FormData();
+                  fd.append("model", model);
+                  fd.append("prompt", prompt);
+                  fd.append("size", size);
+                  fd.append("n", String(n));
+                  fd.append("steps", String(steps));
+                  fd.append("seed", String(seed));
+                  fd.append("response_format", "b64_json");
+                  fd.append("extra", JSON.stringify({ seed, steps, fidelity, ref_resolution: refRes }));
+                  for (const f of refFiles) fd.append("image", f);
+                  r = await api("/v1/images/edits", { form: fd });
+                } else {
+                  r = await api("/v1/images/generations", {
+                    body: { model, prompt, size, n, response_format: "b64_json", extra: { seed, steps, fidelity } },
+                  });
+                }
+                setImgs(r.data.map((d) => ({
+                  src: d.b64_json ? `data:image/png;base64,${d.b64_json}` : (d.url ?? ""),
+                  url: d.url,
+                  seed,
+                  prompt,
+                  model,
+                })));
+                setTook(`${((performance.now() - t0) / 1000).toFixed(1)} s for ${r.data.length} image(s) (${steps} steps, ${fidelity})`);
+                outputs.reload();
+              } catch (e) {
+                setErr((e as Error).message);
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            {busy ? `Generating (${elapsed.toFixed(1)} s)…` : editMode ? "Edit image" : "Generate"}
+          </button>
+          {took && <span className="small muted mono">{took}</span>}
+          <span className="badge" style={{ marginLeft: "auto" }}>AI-generated</span>
+        </div>
+
+        {busy && (
+          <div className="progress amber"><div style={{ width: `${Math.min(95, 10 + (elapsed * 3) % 85)}%` }} /></div>
+        )}
+        {err && <div className="note error">{err}</div>}
+        {imgs.length > 0 && (
+          <div className="images">
+            {imgs.map((it, i) => (
+              <div key={i} className="col" style={{ gap: 6 }}>
+                <img
+                  src={it.src}
+                  alt={`Generated image ${i + 1}: ${it.prompt}`}
+                  style={{ cursor: "pointer" }}
+                  onClick={() => setLightbox({ src: it.src, url: it.url, prompt: it.prompt, model: it.model, seed: it.seed })}
+                />
+                <div className="row">
+                  <button type="button" className="btn btn-small" onClick={() => setLightbox({ src: it.src, url: it.url, prompt: it.prompt, model: it.model, seed: it.seed })}>Zoom</button>
+                  {it.url && <a className="btn btn-small" href={it.url} download>Download</a>}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      <section className="panel" aria-label="Image studio gallery">
+        <div className="row" style={{ justifyContent: "space-between" }}>
+          <h2>Recent images</h2>
+          <span className="tiny muted">Click any saved image to inspect or load as an Edit reference.</span>
+        </div>
+        {gallery.length === 0 ? (
+          <p className="small muted">No saved images yet.</p>
+        ) : (
+          <div className="gallery-grid">
+            {gallery.slice(0, 12).map((o) => (
+              <div key={o.id} className="gallery-card">
+                <img
+                  src={o.url}
+                  alt={o.prompt || o.model}
+                  onClick={() => setLightbox({ src: o.url, url: o.url, prompt: o.prompt, model: o.model, seed: o.metadata?.seed, meta: o.metadata })}
+                />
+                <div className="col" style={{ gap: 4 }}>
+                  <div className="row" style={{ justifyContent: "space-between" }}>
+                    <span className="badge teal">{o.model}</span>
+                    <span className="tiny mono muted">{fmtBytes(o.size_bytes)}</span>
+                  </div>
+                  <span className="tiny muted" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{o.prompt}</span>
+                </div>
+                <div className="row">
+                  {supportsEdit && (
+                    <button type="button" className="btn btn-small" onClick={() => useGalleryAsRef(o)}>Use as Ref</button>
+                  )}
+                  <a className="btn btn-small" href={o.url} download>PNG</a>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {lightbox && (
+        <div className="modal-back" role="dialog" aria-modal="true" aria-label="Image preview" onClick={() => setLightbox(null)}>
+          <div className="modal" onClick={(e) => e.stopPropagation()}>
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <strong>{lightbox.model}{lightbox.seed != null ? ` · seed ${lightbox.seed}` : ""}</strong>
+              <button className="btn btn-small" onClick={() => setLightbox(null)}>Close</button>
+            </div>
+            <img src={lightbox.src} alt={lightbox.prompt} style={{ width: "100%", maxHeight: "65vh", objectFit: "contain", borderRadius: 10, background: "#060e18" }} />
+            <p className="small" style={{ margin: 0 }}>{lightbox.prompt}</p>
+            <div className="row">
+              {lightbox.url && <a className="btn btn-primary btn-small" href={lightbox.url} download>Download PNG</a>}
+              {lightbox.seed != null && (
+                <button type="button" className="btn btn-small" onClick={() => setSeed(Number(lightbox.seed))}>Reuse seed ({lightbox.seed})</button>
+              )}
+              {supportsEdit && lightbox.url && (
+                <button type="button" className="btn btn-small" onClick={() => useGalleryAsRef({ id: "ref", url: lightbox.url!, mime: "image/png" } as OutputItem)}>
+                  Use as Edit Reference
+                </button>
+              )}
+            </div>
+          </div>
         </div>
       )}
-      <label className="field">
-        Prompt
-        <textarea rows={3} value={prompt} onChange={(e) => setPrompt(e.target.value)} />
-      </label>
-      <div className="row">
-        <button
-          className="btn btn-primary"
-          disabled={busy || !model || (editMode && refFiles.length === 0)}
-          onClick={async () => {
-            setErr(null);
-            setBusy(true);
-            const t0 = performance.now();
-            try {
-              let r: { data: { b64_json: string }[] };
-              if (editMode && supportsEdit) {
-                const fd = new FormData();
-                fd.append("model", model);
-                fd.append("prompt", prompt);
-                fd.append("size", size);
-                fd.append("n", String(n));
-                fd.append("response_format", "b64_json");
-                fd.append("extra", JSON.stringify({ seed }));
-                for (const f of refFiles) fd.append("image", f);
-                r = await api("/v1/images/edits", { form: fd });
-              } else {
-                r = await api<{ data: { b64_json: string }[] }>("/v1/images/generations", { body: { model, prompt, size, n, response_format: "b64_json", extra: { seed } } });
-              }
-              setImgs(r.data.map((d) => `data:image/png;base64,${d.b64_json}`));
-              setTook(`${((performance.now() - t0) / 1000).toFixed(1)} s for ${r.data.length} image(s), measured in this browser`);
-            } catch (e) {
-              setErr((e as Error).message);
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          {busy ? "Generating…" : editMode ? "Edit image" : "Generate"}
-        </button>
-        {took && <span className="small muted mono">{took}</span>}
-        <span className="badge" style={{ marginLeft: "auto" }}>AI-generated</span>
-      </div>
-      {err && <div className="note error">{err}</div>}
-      <div className="images">{imgs.map((src, i) => <img key={i} src={src} alt={`Generated image ${i + 1}: ${prompt}`} />)}</div>
     </div>
   );
 }
@@ -562,28 +780,64 @@ function VideoGen({ state }: { state: StateInfo }) {
   const models = modelsOf(state, "video");
   const [model, setModel] = useState(models[0]?.name ?? "");
   useAutoModel(models, model, setModel);
+  const sel = models.find((m) => m.name === model);
   const jobs = usePoll<{ data: JobInfo[] }>("/v1/videos?limit=20", 1500);
-  const [task, setTask] = useState<"t2v" | "i2v" | "upscale">("t2v");
+  const outputs = usePoll<{ data: OutputItem[] }>("/api/outputs?limit=30", 10000);
+  const galleryImgs = (outputs.data?.data ?? []).filter((o) => o.mime.startsWith("image/"));
+
+  const [task, setTask] = useState<"t2v" | "i2v" | "ref2va" | "upscale">("t2v");
   const [prompt, setPrompt] = useState("Camera gliding over a glowing teal moat toward a circuit-board castle at dawn");
   const [size, setSize] = useState("1280x704");
   const [frames, setFrames] = useState(121);
   const [fps, setFps] = useState(24);
+  const [steps, setSteps] = useState(8);
   const [seed, setSeed] = useState(42);
-  const [file, setFile] = useState<File | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   useEffect(() => {
-    if (model.includes("seedvr2")) setTask("upscale");
-    else if (model.includes("i2v") || model.includes("distill")) setTask("i2v");
-    else if (task === "upscale") setTask("t2v");
+    if (model.includes("seedvr2")) {
+      setTask("upscale");
+    } else if (model.includes("h3-ref")) {
+      setTask("ref2va");
+      setSize("768x448");
+      setFrames(124);
+      setFps(24);
+      setSteps(5);
+    } else if (model.includes("minimax-h3")) {
+      setTask("t2v");
+      setSize("768x448");
+      setFrames(124);
+      setFps(24);
+      setSteps(model.includes("turbo") ? 5 : 50);
+    } else if (model.includes("ltx25")) {
+      setTask("t2v");
+      setSize("1280x704");
+      setFrames(121);
+      setFps(24);
+      setSteps(8);
+    } else if (model.includes("i2v") || model.includes("distill")) {
+      setTask("i2v");
+    }
   }, [model]);
+
+  async function pickGalleryImg(id: string) {
+    const item = galleryImgs.find((x) => x.id === id);
+    if (!item) return;
+    try {
+      const f = await fetchOutputAsFile(item);
+      setFiles((prev) => (task === "ref2va" ? [...prev, f].slice(0, 8) : [f]));
+    } catch (e) {
+      setErr((e as Error).message);
+    }
+  }
 
   async function submit() {
     setErr(null);
     setBusy(true);
     try {
-      if (file) {
+      if (files.length > 0) {
         const fd = new FormData();
         fd.append("model", model);
         fd.append("task", task);
@@ -591,11 +845,17 @@ function VideoGen({ state }: { state: StateInfo }) {
         fd.append("size", size);
         fd.append("frames", String(frames));
         fd.append("fps", String(fps));
+        fd.append("steps", String(steps));
         fd.append("seed", String(seed));
-        fd.append(task === "upscale" ? "input_video" : "image", file);
+        if (task === "upscale") fd.append("input_video", files[0]);
+        else if (task === "ref2va") {
+          for (const f of files) fd.append("refs", f);
+        } else {
+          fd.append("image", files[0]);
+        }
         await api("/v1/videos", { form: fd });
       } else {
-        await api("/v1/videos", { body: { model, task, prompt, size, frames, fps, seed } });
+        await api("/v1/videos", { body: { model, task, prompt, size, frames, fps, steps, seed } });
       }
       jobs.reload();
     } catch (e) {
@@ -609,43 +869,77 @@ function VideoGen({ state }: { state: StateInfo }) {
   return (
     <div className="col" style={{ gap: 16 }}>
       <div className="panel">
-        <div className="row" style={{ alignItems: "flex-end" }}>
+        <div className="row" style={{ justifyContent: "space-between", alignItems: "flex-end" }}>
           <ModelSelect models={models} value={model} onChange={setModel} />
-          <label className="field" style={{ width: 160 }}>
+          <span className={`small ${sel?.ready ? "teal" : "amber"}`}>{sel?.ready ? "● ready" : "not loaded: apply a plan with it"}</span>
+        </div>
+        <div className="row" style={{ alignItems: "flex-end" }}>
+          <label className="field" style={{ width: 190 }}>
             Task
             <select value={task} onChange={(e) => setTask(e.target.value as any)}>
               <option value="t2v">Text to video</option>
-              <option value="i2v">Image to video</option>
+              <option value="i2v">Image to video (1st frame)</option>
+              <option value="ref2va">Multi-ref video + audio (H3)</option>
               <option value="upscale">Video upscale</option>
             </select>
           </label>
-          <label className="field" style={{ width: 150 }}>
+          <label className="field" style={{ width: 170 }}>
             Resolution
             <select value={size} onChange={(e) => setSize(e.target.value)}>
-              <option value="832x480">480p (832x480)</option>
-              <option value="1280x704">720p (1280x704)</option>
-              <option value="1280x720">720p (1280x720)</option>
-              <option value="1920x1088">1080p (1920x1088)</option>
+              <option value="768x448">448p fast (768×448)</option>
+              <option value="832x480">480p (832×480)</option>
+              <option value="1280x704">720p LTX (1280×704)</option>
+              <option value="1280x720">720p (1280×720)</option>
+              <option value="1344x768">768p H3 (1344×768)</option>
+              <option value="1920x1088">1080p FHD (1920×1088)</option>
             </select>
           </label>
-          <label className="field" style={{ width: 100 }}>
+          <label className="field" style={{ width: 95 }}>
             Frames
             <input type="number" min={17} max={633} value={frames} onChange={(e) => setFrames(Math.max(1, +e.target.value))} />
           </label>
-          <label className="field" style={{ width: 90 }}>
+          <label className="field" style={{ width: 80 }}>
             FPS
             <input type="number" min={8} max={60} value={fps} onChange={(e) => setFps(Math.max(1, +e.target.value))} />
           </label>
-          <label className="field" style={{ width: 100 }}>
+          <label className="field" style={{ width: 85 }}>
+            Steps
+            <input type="number" min={1} max={100} value={steps} onChange={(e) => setSteps(Math.max(1, +e.target.value))} />
+          </label>
+          <label className="field" style={{ width: 95 }}>
             Seed
             <input type="number" value={seed} onChange={(e) => setSeed(+e.target.value)} />
           </label>
+          <button type="button" className="btn btn-small" onClick={() => setSeed(Math.floor(Math.random() * 100000))}>Random</button>
         </div>
         {task !== "t2v" && (
-          <label className="field">
-            {task === "upscale" ? "Input video (MP4/WebM)" : "Start still image (PNG/JPEG)"}
-            <input type="file" accept={task === "upscale" ? "video/*" : "image/*"} onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-          </label>
+          <div className="col" style={{ gap: 8 }}>
+            <div className="row" style={{ alignItems: "flex-end" }}>
+              <label className="field grow">
+                {task === "upscale" ? "Input video (MP4/WebM)" : task === "ref2va" ? "Reference still images (up to 8)" : "Start still image (PNG/JPEG)"}
+                <input
+                  type="file"
+                  accept={task === "upscale" ? "video/*" : "image/*"}
+                  multiple={task === "ref2va"}
+                  onChange={(e) => setFiles(Array.from(e.target.files ?? []))}
+                />
+              </label>
+              {task !== "upscale" && galleryImgs.length > 0 && (
+                <label className="field" style={{ minWidth: 220 }}>
+                  Or pick from Image Studio
+                  <select value="" onChange={(e) => pickGalleryImg(e.target.value)}>
+                    <option value="">Choose saved image…</option>
+                    {galleryImgs.slice(0, 15).map((g) => (
+                      <option key={g.id} value={g.id}>{g.model}: {(g.prompt || g.id).slice(0, 40)}</option>
+                    ))}
+                  </select>
+                </label>
+              )}
+            </div>
+            {task !== "upscale" && (
+              <FileThumbs files={files} onRemove={(idx) => setFiles((prev) => prev.filter((_, i) => i !== idx))} />
+            )}
+          </div>
         )}
         {task !== "upscale" && (
           <label className="field">

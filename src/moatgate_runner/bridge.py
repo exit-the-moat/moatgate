@@ -312,10 +312,24 @@ class CliJobAdapter:
                 if self.modality in ("image", "image_edit"):
                     return {"created": int(time.time()), "data": [{"b64_json": b64,
                                                                    "revised_prompt": body.get("prompt", "")}]}
-                return {
+                out_payload: dict[str, Any] = {
                     "b64_data": b64,
                     "mime_type": self.default_mime,
                     "ext": self.default_out_ext,
                     "ai_generated": True,
                     "fake": False,
                 }
+                meta_file = Path(f"{out_file}.meta.json")
+                if meta_file.is_file():
+                    try:
+                        meta_obj = json.loads(meta_file.read_text(encoding="utf-8"))
+                        if isinstance(meta_obj, dict):
+                            for mk in ("width", "height", "frames", "fps", "duration_s", "seed", "task", "timings"):
+                                if mk in meta_obj and meta_obj[mk] is not None:
+                                    out_payload[mk] = meta_obj[mk]
+                    except ValueError:
+                        pass
+                poster_file = Path(f"{out_file}.poster.png")
+                if poster_file.is_file():
+                    out_payload["poster_b64"] = base64.b64encode(poster_file.read_bytes()).decode("ascii")
+                return out_payload

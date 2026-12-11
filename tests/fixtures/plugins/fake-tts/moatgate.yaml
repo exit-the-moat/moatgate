@@ -10,5 +10,5 @@ topologies:
   - {name: card, cards: 1, max_concurrency: 1, queue_depth: 4}
 models:
   - {repo: test-org/fake-tts-weights, revision: def456, licence: "Test Community Licence", gated: false}
-licence: {spdx: LicenseRef-test, summary: "test fixture", restrictions: ["no hosted service"]}
+licence: {spdx: LicenseRef-test, summary: "test fixture", restrictions: ["no commercial redistribution"]}
 fake: true
