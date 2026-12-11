@@ -251,4 +251,5 @@ def suggested_presets(reg: Registry, inv: Inventory, weights_ready=None, reserve
         _add("Multi-Modality Studio Pack", pack,
              "Pack chat + media + audio/CPU plugins side by side across available hardware")
 
-    return out[:12]
+    out.sort(key=lambda item: (0 if item.get("weights_ok", True) else 1))
+    return out[:24]

@@ -17,6 +17,7 @@ import json
 import os
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -147,7 +148,10 @@ class HttpBridgeAdapter:
             "MOATGATE_BACKEND_PORT": str(self.backend_port),
         })
         r.phase("opening", 0.05, f"launching backend on port {self.backend_port}")
-        self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        popen_kw: dict[str, Any] = {}
+        if os.name == "posix":
+            popen_kw["start_new_session"] = True
+        self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **popen_kw)
 
         def _pump_logs():
             assert self.proc and self.proc.stdout
@@ -168,8 +172,17 @@ class HttpBridgeAdapter:
                     try:
                         res = hc.get(self.backend_url + hp)
                         if res.status_code < 400:
-                            r.phase("warmup", 0.9, "upstream backend healthy")
-                            return
+                            is_ready = True
+                            if "json" in res.headers.get("content-type", "").lower():
+                                try:
+                                    payload = res.json()
+                                    if isinstance(payload, dict) and "ready" in payload and not payload["ready"]:
+                                        is_ready = False
+                                except ValueError:
+                                    pass
+                            if is_ready:
+                                r.phase("warmup", 0.9, "upstream backend healthy")
+                                return
                     except Exception:  # noqa: BLE001
                         pass
                 time.sleep(0.5)
@@ -178,11 +191,25 @@ class HttpBridgeAdapter:
     def stop_backend(self) -> None:
         self._stop_requested = True
         if self.proc and self.proc.poll() is None:
-            self.proc.terminate()
+            if os.name == "posix":
+                try:
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                except OSError:
+                    self.proc.terminate()
+            else:
+                self.proc.terminate()
             try:
-                self.proc.wait(timeout=15)
+                self.proc.wait(timeout=20)
             except subprocess.TimeoutExpired:
-                self.proc.kill()
+                if os.name == "posix":
+                    try:
+                        os.killpg(self.proc.pid, signal.SIGKILL)
+                    except OSError:
+                        self.proc.kill()
+                else:
+                    self.proc.kill()
                 self.proc.wait(timeout=5)
 
 

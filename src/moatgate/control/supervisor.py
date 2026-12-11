@@ -303,7 +303,7 @@ class Supervisor:
                     shutdown_ok = True
                 except httpx.HTTPError:
                     shutdown_ok = False
-            grace = min(5.0, timeout_s) if shutdown_ok else 0.0
+            grace = min(20.0, timeout_s) if shutdown_ok else 0.0
             if grace > 0:
                 try:
                     await asyncio.wait_for(asyncio.to_thread(proc.wait), grace)
