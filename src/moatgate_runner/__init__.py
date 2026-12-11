@@ -52,6 +52,7 @@ class Runner:
         self.state = {"phase": "starting", "progress": 0.0, "detail": "", "error": None}
         self.ready = threading.Event()
         self._close_hooks: list[Callable[[], None]] = []
+        self._closed = False
         self._server = None
         self.app = FastAPI(title=f"moatgate runner {name}", docs_url=None, redoc_url=None)
         self.metrics: dict[str, float] = {}
@@ -180,10 +181,17 @@ class Runner:
 
         threading.Thread(target=_load, name="load", daemon=True).start()
         self.log(f"listening on {addr}")
-        server.run()  # returns on SIGTERM/SIGINT (uvicorn's handlers) or /shutdown
-        self.close()
+        try:
+            server.run()  # returns on SIGTERM/SIGINT (uvicorn's handlers) or /shutdown
+        except (KeyboardInterrupt, SystemExit):
+            pass
+        finally:
+            self.close()
 
     def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
         clean = True
         for fn in self._close_hooks:
             try:

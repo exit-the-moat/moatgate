@@ -37,7 +37,7 @@ function allowed(k: Key) {
 
 export default function ApiKeys({ state }: { state: StateInfo }) {
   const keys = usePoll<{ data: Key[] }>("/api/keys", 0);
-  const users = usePoll<{ data: { username: string; role: string; email: string; disabled: number; created: number; last_seen: number | null }[] }>("/api/users", 0);
+  const users = usePoll<{ data: { username: string; role: string; email: string; disabled: number; totp_enabled?: number; created: number; last_seen: number | null }[] }>("/api/users", 0);
   const oidc = usePoll<{ enabled: boolean; issuer_url: string; client_id: string; redirect_uri: string; default_role: string; scopes: string; client_secret_set: boolean }>("/api/auth/oidc", 0);
   const [show, setShow] = useState(false);
   const [showUserModal, setShowUserModal] = useState(false);
@@ -165,7 +165,7 @@ a.messages.create(model="${chatModel}", max_tokens=256,
         </div>
         <div className="table-wrap">
           <table>
-            <thead><tr><th>Username</th><th>Role</th><th>Email</th><th>Status</th><th>Last seen</th><th /></tr></thead>
+            <thead><tr><th>Username</th><th>Role</th><th>Email</th><th>2FA</th><th>Status</th><th>Last seen</th><th /></tr></thead>
             <tbody>
               {(users.data?.data ?? []).map((u) => (
                 <tr key={u.username}>
@@ -180,9 +180,18 @@ a.messages.create(model="${chatModel}", max_tokens=256,
                     </select>
                   </td>
                   <td className="small">{u.email || "–"}</td>
+                  <td><span className={`badge ${u.totp_enabled ? "teal" : ""}`}>{u.totp_enabled ? "TOTP on" : "off"}</span></td>
                   <td><span className={`badge ${u.disabled ? "red" : "teal"}`}>{u.disabled ? "disabled" : "active"}</span></td>
                   <td className="small">{fmtTime(u.last_seen)}</td>
                   <td className="row">
+                    {!!u.totp_enabled && (
+                      <button
+                        className="btn btn-small"
+                        onClick={() => window.confirm(`Reset 2FA for '${u.username}'?`) && api(`/api/users/${u.username}/totp`, { method: "DELETE" }).then(users.reload)}
+                      >
+                        Reset 2FA
+                      </button>
+                    )}
                     {u.username !== "admin" && (
                       <>
                         <button
@@ -207,48 +216,50 @@ a.messages.create(model="${chatModel}", max_tokens=256,
         </div>
       </section>
 
-      <section aria-label="OIDC / SSO" className="panel">
-        <div className="row" style={{ justifyContent: "space-between" }}>
-          <h2>OpenID Connect (OIDC / Entra ID)</h2>
+      <details className="panel" aria-label="OIDC / SSO">
+        <summary style={{ cursor: "pointer", fontWeight: 600 }}>
+          Optional SSO: OpenID Connect / Entra ID (not required; username + password + TOTP works standalone) ·{" "}
           <span className={`badge ${oidcEnabled ? "teal" : ""}`}>{oidcEnabled ? "enabled" : "disabled"}</span>
+        </summary>
+        <div className="col" style={{ marginTop: 12 }}>
+          <div className="row">
+            <label className="check">
+              <input type="checkbox" checked={oidcEnabled} onChange={(e) => setOidcEnabled(e.target.checked)} />
+              <span>Enable OIDC SSO</span>
+            </label>
+            <label className="field grow">Issuer URL<input type="url" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} placeholder="https://login.microsoftonline.com/<tenant>/v2.0" /></label>
+            <label className="field">Client ID<input type="text" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} /></label>
+            <label className="field">Client secret{oidc.data?.client_secret_set ? " (saved)" : ""}<input type="password" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} placeholder="write-only" /></label>
+            <label className="field">Default role
+              <select value={oidcRole} onChange={(e) => setOidcRole(e.target.value)}>
+                {["viewer", "user", "operator", "admin"].map((r) => <option key={r}>{r}</option>)}
+              </select>
+            </label>
+          </div>
+          <div className="row">
+            <button
+              className="btn btn-primary"
+              onClick={async () => {
+                setOidcMsg(null);
+                try {
+                  await api("/api/auth/oidc", {
+                    method: "PUT",
+                    body: { enabled: oidcEnabled, issuer_url: oidcIssuer, client_id: oidcClientId, client_secret: oidcSecret || undefined, default_role: oidcRole },
+                  });
+                  setOidcSecret("");
+                  setOidcMsg("OIDC configuration saved.");
+                  oidc.reload();
+                } catch (e) {
+                  setErr((e as Error).message);
+                }
+              }}
+            >
+              Save OIDC config
+            </button>
+            {oidcMsg && <span className="small teal">{oidcMsg}</span>}
+          </div>
         </div>
-        <div className="row">
-          <label className="check">
-            <input type="checkbox" checked={oidcEnabled} onChange={(e) => setOidcEnabled(e.target.checked)} />
-            <span>Enable OIDC SSO</span>
-          </label>
-          <label className="field grow">Issuer URL<input type="url" value={oidcIssuer} onChange={(e) => setOidcIssuer(e.target.value)} placeholder="https://login.microsoftonline.com/<tenant>/v2.0" /></label>
-          <label className="field">Client ID<input type="text" value={oidcClientId} onChange={(e) => setOidcClientId(e.target.value)} /></label>
-          <label className="field">Client secret{oidc.data?.client_secret_set ? " (saved)" : ""}<input type="password" value={oidcSecret} onChange={(e) => setOidcSecret(e.target.value)} placeholder="write-only" /></label>
-          <label className="field">Default role
-            <select value={oidcRole} onChange={(e) => setOidcRole(e.target.value)}>
-              {["viewer", "user", "operator", "admin"].map((r) => <option key={r}>{r}</option>)}
-            </select>
-          </label>
-        </div>
-        <div className="row">
-          <button
-            className="btn btn-primary"
-            onClick={async () => {
-              setOidcMsg(null);
-              try {
-                await api("/api/auth/oidc", {
-                  method: "PUT",
-                  body: { enabled: oidcEnabled, issuer_url: oidcIssuer, client_id: oidcClientId, client_secret: oidcSecret || undefined, default_role: oidcRole },
-                });
-                setOidcSecret("");
-                setOidcMsg("OIDC configuration saved.");
-                oidc.reload();
-              } catch (e) {
-                setErr((e as Error).message);
-              }
-            }}
-          >
-            Save OIDC config
-          </button>
-          {oidcMsg && <span className="small teal">{oidcMsg}</span>}
-        </div>
-      </section>
+      </details>
 
       {show && (
         <NewKey
@@ -307,7 +318,7 @@ function NewUserModal({ onClose, onCreated, onRequireNotice }: { onClose: () => 
       onCreated();
     } catch (e) {
       if (e instanceof ApiError && e.status === 428) {
-        onRequireNotice(e.body?.error?.plugin ?? "drama3", e.message);
+        onRequireNotice(e.body?.plugin ?? e.body?.error?.plugin ?? "drama3", e.message);
         return;
       }
       setErr((e as Error).message);
@@ -361,7 +372,7 @@ function NewKey({ state, onClose, onCreated, onRequireNotice, created }: { state
       onCreated(r.key);
     } catch (e) {
       if (e instanceof ApiError && e.status === 428) {
-        onRequireNotice(e.body?.error?.plugin ?? "drama3", e.message);
+        onRequireNotice(e.body?.plugin ?? e.body?.error?.plugin ?? "drama3", e.message);
         return;
       }
       setErr((e as Error).message);

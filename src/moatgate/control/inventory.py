@@ -158,6 +158,12 @@ def _read_hwmon_sensors() -> list[dict]:
                     entry[key] = round(int(p.read_text().strip()) / scale, 1)
                 except (OSError, ValueError):
                     pass
+        fan_p = d / "fan1_input"
+        if fan_p.is_file():
+            try:
+                entry["fan_rpm"] = int(fan_p.read_text().strip())
+            except (OSError, ValueError):
+                pass
         out.append(entry)
     return out
 
@@ -171,12 +177,18 @@ def _parse_ttsmi_snapshot(raw: str) -> tuple[list[Card], list[Link], str | None]
         bi = d.get("board_info") or d
         board_raw = str(bi.get("board_type") or bi.get("board") or "unknown").lower()
         board = "p150a" if "p150" in board_raw else board_raw
-        pcie = str(bi.get("pcie_status") or bi.get("pcie") or "unknown")
+        pcie_raw = bi.get("pcie_status") or bi.get("pcie")
+        if pcie_raw:
+            pcie = str(pcie_raw).strip()
+        elif bi.get("pcie_speed") is not None and bi.get("pcie_width") is not None:
+            pcie = f"Gen{bi['pcie_speed']} x{str(bi['pcie_width']).strip()}"
+        else:
+            pcie = "unknown"
         fw = bi.get("fw_version") or bi.get("firmware") or (d.get("firmwares") or {}).get("fw_bundle_version")
         tel = d.get("telemetry") or {}
         temp = tel.get("asic_temperature") or tel.get("temp_c")
         try:
-            temp_f = float(str(temp).split()[0]) if temp is not None else None
+            temp_f = float(str(temp).strip().split()[0]) if temp is not None else None
         except ValueError:
             temp_f = None
         dram = P150A_USABLE_DRAM_GB if board == "p150a" else None

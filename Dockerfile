@@ -53,14 +53,34 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/moatgate-entrypoint"]
 CMD ["python", "-m", "moatgate"]
 
-# ---------------------------------------------------------------- 4. card image (STUB)
-# TODO(phase 1a): base this stage on the tt-metal release chosen in phase 0 (v0.82.0 if final, else v0.81.1):
-#   either a Tenstorrent release image/wheel of that tag, or our own tt-metal build in a builder stage.
-#   It needs: tt-metal + ttnn Python env, tt-smi, ffmpeg (mp3 for TTS), faster-whisper (CPU STT), and the licence
-#   notices of everything in the image under /licenses. Don't build tt-metal here until phase 1a decides the base.
-FROM runtime-base AS tt
-LABEL org.opencontainers.image.description="Moatgate card image (stub: no tt-metal runtime yet)"
-ENV MOATGATE_TT_METAL=none
+# ---------------------------------------------------------------- 4. card image (Tenstorrent Blackhole tt-metal base)
+ARG TT_BASE_IMAGE=ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64:0.20.0-de59f8a-03fa3af
+FROM ${TT_BASE_IMAGE} AS tt
+USER root
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends tini curl git ca-certificates util-linux ffmpeg \
+ && rm -rf /var/lib/apt/lists/* \
+ && (getent group moatgate >/dev/null || groupadd --system moatgate) \
+ && (id -u moatgate >/dev/null 2>&1 || useradd --system --gid moatgate --home /data --shell /usr/sbin/nologin moatgate) \
+ && (id -u runner >/dev/null 2>&1 || useradd --system --gid moatgate --home /nonexistent --shell /usr/sbin/nologin runner) \
+ && (id -u builder >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin builder)
+COPY --from=runtime-base /opt/moatgate/venv /opt/moatgate/venv
+COPY deploy/entrypoint.sh /usr/local/bin/moatgate-entrypoint
+COPY LICENSE /licenses/moatgate/LICENSE
+ENV PATH=/opt/moatgate/venv/bin:$PATH \
+    MOATGATE_DATA=/data \
+    MOATGATE_HOST=0.0.0.0 \
+    MOATGATE_PORT=8090 \
+    MOATGATE_FAKE=0 \
+    MOATGATE_TT_METAL=de59f8a \
+    PYTHONUNBUFFERED=1
+VOLUME ["/data"]
+EXPOSE 8090
+HEALTHCHECK --interval=15s --timeout=5s --start-period=60s --retries=4 \
+  CMD curl -fsS http://127.0.0.1:8090/api/health || exit 1
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/moatgate-entrypoint"]
+CMD ["python", "-m", "moatgate"]
 
 # ---------------------------------------------------------------- 5. fake mode (default)
 FROM runtime-base AS fake

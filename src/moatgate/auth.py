@@ -138,7 +138,9 @@ class AuthStore:
 
     # ---- multi-user accounts & OIDC ----
     def list_users(self) -> list[dict]:
-        rows = self.db.all("SELECT username,role,email,disabled,created,last_seen FROM users ORDER BY created")
+        rows = self.db.all(
+            "SELECT username,role,email,disabled,created,last_seen,totp_enabled FROM users ORDER BY created"
+        )
         return [dict(r) for r in rows]
 
     def create_user(self, username: str, password: str, role: str = "user", email: str = "") -> dict:
@@ -206,6 +208,113 @@ class AuthStore:
         self.db.set_meta("oidc_config", json.dumps(cur))
         self.db.event("auth.oidc_config", {"enabled": bool(cur.get("enabled")), "issuer_url": cur.get("issuer_url")})
         return self.get_oidc_config()
+
+    # ---- TOTP 2FA ----
+    def totp_status(self, username: str) -> dict:
+        r = self.db.one(
+            "SELECT totp_secret, totp_enabled, totp_recovery_hashes FROM users WHERE username=?",
+            (username,),
+        )
+        if not r:
+            return {"enabled": False, "has_pending": False, "recovery_remaining": 0}
+        hashes = json.loads(r["totp_recovery_hashes"] or "[]")
+        return {
+            "enabled": bool(r["totp_enabled"]),
+            "has_pending": bool(r["totp_secret"]) and not bool(r["totp_enabled"]),
+            "recovery_remaining": len(hashes),
+        }
+
+    def totp_begin_setup(self, username: str) -> dict:
+        from .totp import generate_secret, provisioning_uri
+        r = self.db.one("SELECT totp_enabled FROM users WHERE username=?", (username,))
+        if not r:
+            raise APIError(404, "not_found_error", f"user '{username}' not found")
+        if r["totp_enabled"]:
+            raise APIError(409, "invalid_request_error", "TOTP 2FA is already enabled; disable it first")
+        sec = generate_secret()
+        self.db.execute(
+            "UPDATE users SET totp_secret=?, totp_enabled=0, totp_recovery_hashes='[]', totp_last_step=NULL "
+            "WHERE username=?",
+            (sec, username),
+        )
+        return {
+            "secret": sec,
+            "otpauth_uri": provisioning_uri(sec, username, issuer="Moatgate"),
+            "issuer": "Moatgate",
+            "account": username,
+        }
+
+    def totp_confirm_enable(self, username: str, code: str) -> dict:
+        from .totp import generate_recovery_codes, hash_recovery_code, verify_totp
+        r = self.db.one("SELECT totp_secret, totp_enabled FROM users WHERE username=?", (username,))
+        if not r:
+            raise APIError(404, "not_found_error", f"user '{username}' not found")
+        if r["totp_enabled"]:
+            raise APIError(409, "invalid_request_error", "TOTP 2FA is already enabled")
+        if not r["totp_secret"]:
+            raise APIError(400, "invalid_request_error", "start TOTP setup first")
+        step = verify_totp(r["totp_secret"], code)
+        if step is None:
+            raise APIError(400, "invalid_request_error", "invalid 6-digit authenticator code")
+        recovery_codes = generate_recovery_codes(8)
+        hashes = [hash_recovery_code(c) for c in recovery_codes]
+        self.db.execute(
+            "UPDATE users SET totp_enabled=1, totp_recovery_hashes=?, totp_last_step=? WHERE username=?",
+            (json.dumps(hashes), step, username),
+        )
+        self.db.event("auth.totp_enabled", {"username": username}, username)
+        return {"enabled": True, "recovery_codes": recovery_codes, "shown_once": True}
+
+    def verify_user_totp(self, username: str, code: str) -> bool:
+        from .totp import hash_recovery_code, verify_totp
+        r = self.db.one(
+            "SELECT totp_secret, totp_enabled, totp_recovery_hashes, totp_last_step FROM users WHERE username=?",
+            (username,),
+        )
+        if not r or not r["totp_enabled"]:
+            return True
+        if not r["totp_secret"]:
+            return False
+        step = verify_totp(r["totp_secret"], code, last_step=r["totp_last_step"])
+        if step is not None:
+            self.db.execute("UPDATE users SET totp_last_step=? WHERE username=?", (step, username))
+            return True
+        cand_h = hash_recovery_code(code)
+        hashes = json.loads(r["totp_recovery_hashes"] or "[]")
+        for idx, stored_h in enumerate(hashes):
+            if hmac.compare_digest(cand_h, stored_h):
+                remaining = hashes[:idx] + hashes[idx + 1:]
+                self.db.execute(
+                    "UPDATE users SET totp_recovery_hashes=? WHERE username=?",
+                    (json.dumps(remaining), username),
+                )
+                self.db.event("auth.totp_recovery_used", {"username": username, "remaining": len(remaining)}, username)
+                return True
+        return False
+
+    def totp_disable(self, username: str, password: str, code: str) -> dict:
+        if not self.check_password(password, username=username):
+            raise APIError(401, "authentication_error", "wrong password")
+        if not self.verify_user_totp(username, code):
+            raise APIError(401, "authentication_error", "invalid authenticator or recovery code")
+        self.db.execute(
+            "UPDATE users SET totp_secret=NULL, totp_enabled=0, totp_recovery_hashes='[]', totp_last_step=NULL "
+            "WHERE username=?",
+            (username,),
+        )
+        self.db.event("auth.totp_disabled", {"username": username}, username)
+        return {"enabled": False}
+
+    def totp_admin_reset(self, username: str, actor: str = "admin") -> dict:
+        if not self.db.one("SELECT 1 FROM users WHERE username=?", (username,)):
+            raise APIError(404, "not_found_error", f"user '{username}' not found")
+        self.db.execute(
+            "UPDATE users SET totp_secret=NULL, totp_enabled=0, totp_recovery_hashes='[]', totp_last_step=NULL "
+            "WHERE username=?",
+            (username,),
+        )
+        self.db.event("auth.totp_reset", {"username": username}, actor)
+        return {"username": username, "totp_enabled": False}
 
     # ---- sessions ----
     def new_session(self, principal: str = "admin") -> str:

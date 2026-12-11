@@ -36,8 +36,19 @@ H3 never goes into Moatgate or any hosted service without flow-down terms and ex
     OIDC configuration, and Drama 3 `428` hosted-service operator terms guardrail.
   - Upgraded Web UI with **Outputs** gallery (`Outputs.tsx`), **System** (`System.tsx`: host health, diagnostics,
     storage manager, builds, licences), **Card plan** (suggested presets, optional "Leave 1 card free", per-card keep-free,
-    fill copies, live telemetry), **Playground** (persistent conversations + job step details), and **API & Access**
-    (users/RBAC, OIDC config, 428 Drama 3 notice modal).
+    fill copies, live telemetry), **Playground** (persistent conversations + job step details), **Settings** (TOTP 2FA setup
+    & recovery codes), and **API & Access** (users/RBAC, 2FA column/reset, collapsible OIDC config, 428 Drama 3 notice modal).
+- **TOTP 2FA, Container & Real Hardware Bring-up (`fedora-ai`)**:
+  - Added pure-stdlib RFC 6238 TOTP (`src/moatgate/totp.py`) + 8 single-use recovery codes + anti-replay step tracking,
+    DB migration #4, `/api/auth/totp/*` & `401 totp_required` login challenge, plus Web UI login & setup flows.
+  - Updated `Dockerfile` `tt` target (pinned to `vllm-tt-metal-src-release-ubuntu-22.04-amd64:0.20.0-de59f8a-03fa3af`
+    with isolated `/opt/moatgate/venv`) and `deploy/entrypoint.sh` (`outputs/video`, `licences`, `logs/builds`).
+  - Updated `inventory.py` & `telemetry.py` for real `tt-smi 6.6.0` PCIe (`pcie_speed`/`pcie_width`) + hwmon sensors +
+    1 GB hugepages (`/sys/kernel/mm/hugepages/hugepages-1048576kB`, `Hugetlb`), and fixed POSIX runner clean shutdown /
+    reader draining in `Runner.run` and `Supervisor.stop`.
+  - Verified live on `fedora-ai` (`MOATGATE_FAKE=0`): 4 × p150a detected (`Gen3 x16/x2/x1/x1`, `fw 19.15.0.0`), real temps
+    & wattage, 16 × 1 GB hugepages, Prometheus `/metrics`, live TOTP + recovery-code login, and live Card 0 `ttnn`
+    open/matmul `SMOKE_OK` switch -> inference -> provenance -> `stopped_clean` (`0` I/O errors).
 
 Renamed from Drawbridge on 14 Nov (DECISIONS D-30): GitHub repos, local folders and the signing key folder
 (`%USERPROFILE%\.moatgate\index-signing\`) all use the new name.

@@ -339,3 +339,85 @@ def test_real_bridge_adapters(tmp_path):
     out = asyncio.run(cb.execute_job({"prompt": "hi"}, job_id="vid_test1"))
     assert base64.b64decode(out["b64_data"]) == b"FAKEVIDEO"
     assert r2.jobs["vid_test1"]["status"] == "completed"
+
+
+def test_totp_2fa_and_recovery_codes(tmp_path):
+    from moatgate.totp import totp_code
+
+    s = make_settings(tmp_path)
+    with TestClient(create_app(s)) as c:
+        csrf = {"x-moatgate-csrf": "1"}
+        # Admin logs in via session and creates user 'bob'
+        assert c.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW}).status_code == 200
+        assert c.post("/api/users", json={"username": "bob", "password": "bob-password-1", "role": "operator"},
+                      headers=csrf).status_code == 201
+
+        # Bob logs in without 2FA yet
+        c.cookies.clear()
+        assert c.post("/api/auth/login", json={"username": "bob", "password": "bob-password-1"}).status_code == 200
+        assert c.get("/api/auth/me").json()["totp_enabled"] is False
+
+        # Begin TOTP setup -> verify with real code -> obtain 8 recovery codes
+        setup = c.post("/api/auth/totp/setup", headers=csrf)
+        assert setup.status_code == 200
+        sec = setup.json()["secret"]
+        assert setup.json()["otpauth_uri"].startswith("otpauth://totp/")
+
+        bad = c.post("/api/auth/totp/enable", json={"code": "000000"}, headers=csrf)
+        assert bad.status_code == 400
+        code_now = totp_code(sec)
+        en = c.post("/api/auth/totp/enable", json={"code": code_now}, headers=csrf)
+        assert en.status_code == 200 and en.json()["enabled"] is True
+        recovery = en.json()["recovery_codes"]
+        assert len(recovery) == 8
+
+        # Clear session: password-only login must return 401 totp_required
+        c.cookies.clear()
+        no_totp = c.post("/api/auth/login", json={"username": "bob", "password": "bob-password-1"})
+        assert no_totp.status_code == 401 and no_totp.json()["type"] == "totp_required" and no_totp.json()["totp_required"] is True
+
+        # Immediate replay of exact step used at enable fails (anti-replay)
+        replay = c.post("/api/auth/login", json={"username": "bob", "password": "bob-password-1", "totp_code": code_now})
+        assert replay.status_code == 401
+
+        # Single-use recovery code works once, then rejected on reuse
+        ok_rec = c.post("/api/auth/login",
+                        json={"username": "bob", "password": "bob-password-1", "totp_code": recovery[0]})
+        assert ok_rec.status_code == 200 and ok_rec.json()["totp_enabled"] is True
+        assert c.get("/api/auth/totp").json()["recovery_remaining"] == 7
+
+        c.cookies.clear()
+        reuse_rec = c.post("/api/auth/login",
+                           json={"username": "bob", "password": "bob-password-1", "totp_code": recovery[0]})
+        assert reuse_rec.status_code == 401
+
+        # Login with another recovery code and disable TOTP
+        assert c.post("/api/auth/login",
+                      json={"username": "bob", "password": "bob-password-1", "totp_code": recovery[1]}).status_code == 200
+        assert c.post("/api/auth/totp/disable",
+                      json={"password": "bob-password-1", "code": recovery[2]}, headers=csrf).status_code == 200
+        assert c.get("/api/auth/totp").json()["enabled"] is False
+
+
+def test_real_ttsmi_660_parser():
+    from moatgate.control.inventory import _parse_ttsmi_snapshot
+
+    sample = json.dumps({
+        "device_info": [
+            {
+                "board_info": {"board_type": "p150a", "pcie_speed": 3, "pcie_width": "16"},
+                "telemetry": {"asic_temperature": "47.0", "power": " 32.0", "aiclk": " 800"},
+                "firmwares": {"fw_bundle_version": "19.15.0.0"},
+            },
+            {
+                "board_info": {"board_type": "p150a", "pcie_speed": 3, "pcie_width": "2"},
+                "telemetry": {"asic_temperature": "46.8", "power": " 29.0", "aiclk": " 800"},
+                "firmwares": {"fw_bundle_version": "19.15.0.0"},
+            },
+        ]
+    })
+    cards, _links, err = _parse_ttsmi_snapshot(sample)
+    assert err is None and len(cards) == 2
+    assert cards[0].pcie == "Gen3 x16" and cards[0].temp_c == 47.0 and cards[0].firmware == "19.15.0.0"
+    assert cards[1].pcie == "Gen3 x2" and cards[1].temp_c == 46.8
+

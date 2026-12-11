@@ -58,7 +58,10 @@ def host_health(core: Core) -> dict:
         if "HugePages_Total" in mem:
             hugepages_total = mem["HugePages_Total"]
             hugepages_free = mem.get("HugePages_Free", 0)
-    elif os.name == "nt":
+        hugetlb_gb = round(mem.get("Hugetlb", 0) / 1024 / 1024, 2) if "Hugetlb" in mem else None
+    else:
+        hugetlb_gb = None
+    if os.name == "nt":
         import ctypes
 
         class MEMORYSTATUSEX(ctypes.Structure):
@@ -86,6 +89,17 @@ def host_health(core: Core) -> dict:
         except OSError:
             load_avg = None
 
+    hp1g_dir = Path("/sys/kernel/mm/hugepages/hugepages-1048576kB")
+    hp1g_total = None
+    hp1g_free = None
+    try:
+        if hp1g_dir.is_dir():
+            hp1g_total = int((hp1g_dir / "nr_hugepages").read_text(encoding="utf-8").strip())
+            hp1g_free = int((hp1g_dir / "free_hugepages").read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        pass
+    hugepages_1g_dir = Path("/dev/hugepages-1G").is_dir()
+
     dev_dir = Path("/dev/tenstorrent")
     tt_devs = sorted(p.name for p in dev_dir.iterdir()) if dev_dir.is_dir() else []
     inv = core.inventory()
@@ -107,6 +121,10 @@ def host_health(core: Core) -> dict:
         "swap_used_gb": swap_used_gb,
         "hugepages_total": hugepages_total,
         "hugepages_free": hugepages_free,
+        "hugepages_1g_total": hp1g_total,
+        "hugepages_1g_free": hp1g_free,
+        "hugetlb_gb": hugetlb_gb,
+        "hugepages_1g_dir": hugepages_1g_dir,
         "disk": {
             "path": str(s.data_dir),
             "total_gb": round(du.total / 1024 ** 3, 2),
@@ -144,6 +162,8 @@ def _read_live_card_metrics(n_cards: int, fake: bool) -> dict[int, dict]:
         if idx in out:
             out[idx]["temp_c"] = hm.get("temp_c")
             out[idx]["power_w"] = hm.get("power_w")
+            if "fan_rpm" in hm:
+                out[idx]["fan_rpm"] = hm["fan_rpm"]
     ttsmi = shutil.which("tt-smi")
     if os.path.isdir("/dev/tenstorrent") and ttsmi:
         try:
@@ -159,12 +179,12 @@ def _read_live_card_metrics(n_cards: int, fake: bool) -> dict[int, dict]:
                     slot.setdefault("ddr_total_gb", c.dram_usable_gb)
                     d = devs[c.index] if c.index < len(devs) else {}
                     tel = d.get("telemetry") or {}
-                    for src_k, dst_k in (("power", "power_w"), ("tdp", "power_w"), ("aiclk", "aiclk_mhz"),
-                                         ("ddr_used_gb", "ddr_used_gb")):
+                    for src_k, dst_k in (("power", "power_w"), ("board_power", "power_w"), ("tdp", "power_w"),
+                                         ("aiclk", "aiclk_mhz"), ("ddr_used_gb", "ddr_used_gb")):
                         v = tel.get(src_k)
                         if v is not None and slot.get(dst_k) is None:
                             try:
-                                val = float(str(v).split()[0])
+                                val = float(str(v).strip().split()[0])
                                 slot[dst_k] = int(val) if dst_k == "aiclk_mhz" else val
                             except ValueError:
                                 pass
@@ -292,9 +312,10 @@ def diagnose_cards(core: Core, reset_probe: bool = False) -> dict:
         "detail": f"{len(inv.cards)} card(s) detected ({inv.source})",
     })
 
-    # PCIe width/generation warnings (Channel reality check: Gen3 x4 warning vs x16)
+    # PCIe width/generation warnings (Channel reality check: Gen3 x1/x2/x4 warning vs x16)
+    import re
     for c in inv.cards:
-        pcie_warn = "x4" in c.pcie.lower() or "x1" in c.pcie.lower()
+        pcie_warn = bool(re.search(r"\bx[124]\b", c.pcie.lower()))
         checks.append({
             "name": f"card_{c.index}_pcie_fw",
             "ok": c.enabled and not pcie_warn,
@@ -309,13 +330,17 @@ def diagnose_cards(core: Core, reset_probe: bool = False) -> dict:
         "detail": f"{len(inv.links)} link(s): {[(l.a, l.b) for l in inv.links]}",
     })
 
-    # Hugepages check on real Linux hosts
-    if not core.settings.fake and health.get("hugepages_total") is not None:
-        hp_ok = (health["hugepages_total"] or 0) > 0
+    # Hugepages check on real Linux hosts (supports 2MB and 1GB Tenstorrent hugepages)
+    if not core.settings.fake and (health.get("hugepages_total") is not None or health.get("hugepages_1g_total") is not None):
+        hp2_tot = health.get("hugepages_total") or 0
+        hp1g_tot = health.get("hugepages_1g_total") or 0
+        ht_gb = health.get("hugetlb_gb") or 0
+        hp_dir = bool(health.get("hugepages_1g_dir"))
+        hp_ok = hp2_tot > 0 or hp1g_tot > 0 or ht_gb > 0 or hp_dir
         checks.append({
             "name": "hugepages",
             "ok": hp_ok,
-            "detail": f"HugePages_Total={health['hugepages_total']}, Free={health['hugepages_free']}",
+            "detail": f"1G={hp1g_tot} (free {health.get('hugepages_1g_free')}), Hugetlb={ht_gb} GB, 2M={hp2_tot}",
         })
 
     # Disk headroom check

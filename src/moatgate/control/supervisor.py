@@ -220,8 +220,10 @@ class Supervisor:
         inst.proc = subprocess.Popen(entry, cwd=str(inst.plugin.path), env=self._env(inst), stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
                                      encoding="utf-8", errors="replace", bufsize=1, **kw)
-        threading.Thread(target=self._reader, args=(inst, inst.proc), daemon=True,
-                         name=f"log-{inst.key}").start()
+        t = threading.Thread(target=self._reader, args=(inst, inst.proc), daemon=True,
+                             name=f"log-{inst.key}")
+        inst._reader_thread = t  # type: ignore[attr-defined]
+        t.start()
 
     def _reader(self, inst: Instance, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
@@ -294,23 +296,38 @@ class Supervisor:
         inst.state = "stopping"
         inst.accepting = False
         if proc.poll() is None:
-            if os.name == "posix":
+            shutdown_ok = False
+            if inst.port:
                 try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-            else:
-                try:
-                    await self._http.post(inst.base_url + "/shutdown", timeout=3.0)
+                    await self._http.post(inst.base_url + "/shutdown", timeout=2.0)
+                    shutdown_ok = True
                 except httpx.HTTPError:
+                    shutdown_ok = False
+            grace = min(5.0, timeout_s) if shutdown_ok else 0.0
+            if grace > 0:
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(proc.wait), grace)
+                except asyncio.TimeoutError:
+                    pass
+            if proc.poll() is None:
+                if os.name == "posix":
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+                else:
                     proc.terminate()
-            try:
-                await asyncio.wait_for(asyncio.to_thread(proc.wait), timeout_s)
-            except asyncio.TimeoutError:
-                self._line(inst, f"[moatgate] no exit after {timeout_s:.0f} s: SIGKILL")
-                proc.kill()
-                await asyncio.to_thread(proc.wait)
-        await asyncio.sleep(0.1)  # reader thread: last lines (the close marker)
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(proc.wait), max(1.0, timeout_s - grace))
+                except asyncio.TimeoutError:
+                    self._line(inst, f"[moatgate] no exit after {timeout_s:.0f} s: SIGKILL")
+                    proc.kill()
+                    await asyncio.to_thread(proc.wait)
+        rt = getattr(inst, "_reader_thread", None)
+        if rt is not None:
+            await asyncio.to_thread(rt.join, 2.0)
+        else:
+            await asyncio.sleep(0.1)  # reader thread: last lines (the close marker)
         clean = inst.clean_close
         inst.state = "stopped_clean" if clean else "stopped_unclean"
         self._line(inst, f"[moatgate] {inst.state}")

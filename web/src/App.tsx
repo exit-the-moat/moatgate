@@ -68,6 +68,8 @@ const NAV = [
 function Login({ onDone }: { onDone: () => void }) {
   const [username, setUsername] = useState("admin");
   const [pw, setPw] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [needTotp, setNeedTotp] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   return (
     <div className="login">
@@ -75,10 +77,18 @@ function Login({ onDone }: { onDone: () => void }) {
         className="panel"
         onSubmit={async (e) => {
           e.preventDefault();
+          setErr(null);
           try {
-            await api("/api/auth/login", { body: { username: username.trim() || "admin", password: pw } });
+            const payload: Record<string, any> = { username: username.trim() || "admin", password: pw };
+            if (needTotp || totpCode.trim()) payload.totp_code = totpCode.trim();
+            await api("/api/auth/login", { body: payload });
             onDone();
           } catch (ex) {
+            if (ex instanceof ApiError && ex.status === 401 && (ex.body?.type === "totp_required" || ex.body?.totp_required)) {
+              setNeedTotp(true);
+              setErr("Enter your 6-digit authenticator code or an 8-character recovery code.");
+              return;
+            }
             setErr((ex as Error).message);
           }
         }}
@@ -96,8 +106,21 @@ function Login({ onDone }: { onDone: () => void }) {
         </label>
         <label className="field">
           Password
-          <input type="password" autoFocus value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
+          <input type="password" autoFocus={!needTotp} value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="current-password" />
         </label>
+        {needTotp && (
+          <label className="field">
+            Authenticator / recovery code
+            <input
+              type="text"
+              autoFocus
+              value={totpCode}
+              onChange={(e) => setTotpCode(e.target.value)}
+              placeholder="123456 or XXXX-XXXX"
+              autoComplete="one-time-code"
+            />
+          </label>
+        )}
         {err && <div className="note error">{err}</div>}
         <button className="btn btn-primary" type="submit">Sign in</button>
         <p className="tiny muted">Default user is admin (password printed once to container log at first start).</p>

@@ -145,6 +145,13 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX idx_builds_plugin_started ON builds(plugin_id, started DESC);
     """,
+    # 4: per-user TOTP 2FA secret, recovery code hashes, replay protection step
+    """
+    ALTER TABLE users ADD COLUMN totp_secret TEXT;
+    ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE users ADD COLUMN totp_recovery_hashes TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE users ADD COLUMN totp_last_step INTEGER;
+    """,
 ]
 
 

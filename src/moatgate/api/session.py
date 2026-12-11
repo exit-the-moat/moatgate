@@ -16,6 +16,7 @@ router = APIRouter(prefix="/api")
 class LoginBody(BaseModel):
     password: str
     username: str = "admin"
+    totp_code: str | None = None
 
 
 @router.post("/auth/login")
@@ -25,11 +26,24 @@ async def login(body: LoginBody, request: Request, response: Response):
     if not role:
         request.app.state.db.event("auth.login_failed", {"username": body.username})
         raise APIError(401, "authentication_error", "wrong username or password")
+    st = store.totp_status(body.username)
+    if st["enabled"]:
+        if not body.totp_code or not body.totp_code.strip():
+            raise APIError(
+                401,
+                "totp_required",
+                "Authenticator (TOTP) or recovery code required",
+                extra={"totp_required": True},
+            )
+        if not store.verify_user_totp(body.username, body.totp_code):
+            request.app.state.db.event("auth.totp_failed", {"username": body.username})
+            raise APIError(401, "authentication_error", "invalid authenticator or recovery code")
     tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https", path="/")
-    request.app.state.db.event("auth.login", {"role": role}, body.username)
-    return {"ok": True, "username": body.username, "role": role, "csrf_header": "x-moatgate-csrf"}
+    request.app.state.db.event("auth.login", {"role": role, "totp": st["enabled"]}, body.username)
+    return {"ok": True, "username": body.username, "role": role, "totp_enabled": st["enabled"],
+            "csrf_header": "x-moatgate-csrf"}
 
 
 @router.post("/auth/logout")
@@ -42,8 +56,50 @@ async def logout(request: Request, response: Response):
 
 
 @router.get("/auth/me")
-async def me(p: Principal = Depends(get_principal)):
-    return {"kind": p.kind, "name": p.name, "role": p.role, "is_admin": p.is_admin, "via": p.via, "key_id": p.key_id}
+async def me(request: Request, p: Principal = Depends(get_principal)):
+    st = request.app.state.auth.totp_status(p.name)
+    return {"kind": p.kind, "name": p.name, "role": p.role, "is_admin": p.is_admin,
+            "via": p.via, "key_id": p.key_id, "totp_enabled": st["enabled"]}
+
+
+class TotpEnableBody(BaseModel):
+    code: str = Field(min_length=6, max_length=16)
+
+
+class TotpDisableBody(BaseModel):
+    password: str
+    code: str = Field(min_length=6, max_length=16)
+
+
+@router.get("/auth/totp")
+async def totp_status(request: Request, p: Principal = Depends(get_principal)):
+    return request.app.state.auth.totp_status(p.name)
+
+
+@router.post("/auth/totp/setup")
+async def totp_setup(request: Request, p: Principal = Depends(get_principal)):
+    if p.via != "session":
+        raise APIError(400, "invalid_request_error", "TOTP setup requires a user session (sign in with username/password)")
+    return request.app.state.auth.totp_begin_setup(p.name)
+
+
+@router.post("/auth/totp/enable")
+async def totp_enable(body: TotpEnableBody, request: Request, p: Principal = Depends(get_principal)):
+    if p.via != "session":
+        raise APIError(400, "invalid_request_error", "TOTP setup requires a user session")
+    return request.app.state.auth.totp_confirm_enable(p.name, body.code)
+
+
+@router.post("/auth/totp/disable")
+async def totp_disable(body: TotpDisableBody, request: Request, p: Principal = Depends(get_principal)):
+    if p.via != "session":
+        raise APIError(400, "invalid_request_error", "TOTP disable requires a user session")
+    return request.app.state.auth.totp_disable(p.name, body.password, body.code)
+
+
+@router.delete("/users/{username}/totp")
+async def admin_reset_totp(username: str, request: Request, p: Principal = Depends(require_admin)):
+    return request.app.state.auth.totp_admin_reset(username, actor=p.name)
 
 
 def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin",

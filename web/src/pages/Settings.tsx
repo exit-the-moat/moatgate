@@ -7,6 +7,12 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const voices = usePoll<{ data: { id: string; name: string; bytes: number }[] }>("/api/voices", 0);
+  const totp = usePoll<{ enabled: boolean; has_pending: boolean; recovery_remaining: number }>("/api/auth/totp", 0);
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; otpauth_uri: string } | null>(null);
+  const [totpCode, setTotpCode] = useState("");
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [disPw, setDisPw] = useState("");
+  const [disCode, setDisCode] = useState("");
   const health = usePoll<{ version: string; links?: Record<string, string> }>("/api/health", 0);
   const [vName, setVName] = useState("");
   const [vText, setVText] = useState("");
@@ -114,10 +120,88 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
           </details>
         </section>
 
-        <section className="side panel" aria-label="Password">
-          <h2>Admin password</h2>
-          <label className="field">New password (8+ characters)<input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></label>
-          <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setErr(e.message))}>Change password</button>
+        <section className="side col" aria-label="Security">
+          <div className="panel">
+            <h2>Admin password</h2>
+            <label className="field">New password (8+ characters)<input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></label>
+            <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setErr(e.message))}>Change password</button>
+          </div>
+
+          <div className="panel" aria-label="Two-Factor Authentication">
+            <div className="row" style={{ justifyContent: "space-between" }}>
+              <h2>Two-Factor (TOTP)</h2>
+              <span className={`badge ${totp.data?.enabled ? "teal" : ""}`}>
+                {totp.data?.enabled ? "enabled" : "off"}
+              </span>
+            </div>
+            {!totp.data?.enabled && !totpSetup && (
+              <button
+                className="btn btn-primary"
+                onClick={() => api<{ secret: string; otpauth_uri: string }>("/api/auth/totp/setup", { body: {} })
+                  .then((r) => { setTotpSetup(r); setRecoveryCodes(null); setErr(null); })
+                  .catch((e) => setErr(e.message))}
+              >
+                Set up TOTP authenticator
+              </button>
+            )}
+            {totpSetup && !totp.data?.enabled && (
+              <div className="col" style={{ gap: 8 }}>
+                <div className="note info">Add this secret key or `otpauth://` URI to your authenticator app, then enter a 6-digit code below.</div>
+                <label className="field">
+                  Base32 secret
+                  <div className="row" style={{ flexWrap: "nowrap" }}>
+                    <input type="text" readOnly value={totpSetup.secret} className="mono" />
+                    <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(totpSetup.secret)}>Copy</button>
+                  </div>
+                </label>
+                <label className="field">
+                  Provisioning URI
+                  <div className="row" style={{ flexWrap: "nowrap" }}>
+                    <input type="text" readOnly value={totpSetup.otpauth_uri} className="mono small" />
+                    <button className="btn btn-small" onClick={() => navigator.clipboard.writeText(totpSetup.otpauth_uri)}>Copy</button>
+                  </div>
+                </label>
+                <label className="field">
+                  6-digit code
+                  <input type="text" value={totpCode} onChange={(e) => setTotpCode(e.target.value)} placeholder="123456" />
+                </label>
+                <div className="row">
+                  <button
+                    className="btn btn-primary"
+                    disabled={totpCode.trim().length < 6}
+                    onClick={() => api<{ enabled: boolean; recovery_codes: string[] }>("/api/auth/totp/enable", { body: { code: totpCode } })
+                      .then((r) => { setRecoveryCodes(r.recovery_codes); setTotpSetup(null); setTotpCode(""); totp.reload(); setMsg("TOTP 2FA enabled."); })
+                      .catch((e) => setErr(e.message))}
+                  >
+                    Verify &amp; enable
+                  </button>
+                  <button className="btn btn-small" onClick={() => setTotpSetup(null)}>Cancel</button>
+                </div>
+              </div>
+            )}
+            {recoveryCodes && (
+              <div className="col" style={{ gap: 6 }}>
+                <div className="note amber">Recovery codes (shown once — save them offline):</div>
+                <pre className="code">{recoveryCodes.join("\n")}</pre>
+              </div>
+            )}
+            {totp.data?.enabled && (
+              <div className="col" style={{ gap: 8 }}>
+                <span className="small muted">{totp.data.recovery_remaining} single-use recovery code(s) remaining.</span>
+                <label className="field">Current password<input type="password" value={disPw} onChange={(e) => setDisPw(e.target.value)} /></label>
+                <label className="field">TOTP or recovery code<input type="text" value={disCode} onChange={(e) => setDisCode(e.target.value)} /></label>
+                <button
+                  className="btn btn-danger btn-small"
+                  disabled={!disPw || disCode.trim().length < 6}
+                  onClick={() => api("/api/auth/totp/disable", { body: { password: disPw, code: disCode } })
+                    .then(() => { setDisPw(""); setDisCode(""); setRecoveryCodes(null); totp.reload(); setMsg("TOTP 2FA disabled."); })
+                    .catch((e) => setErr(e.message))}
+                >
+                  Disable TOTP
+                </button>
+              </div>
+            )}
+          </div>
         </section>
       </div>
 
