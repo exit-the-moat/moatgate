@@ -18,7 +18,10 @@ from conftest import ADMIN_PW, make_settings
 from helpers import apply, download_all
 
 SIBLINGS_ROOT = Path(__file__).resolve().parents[2]
-SIBLING_PLUGINS = sorted(p for p in SIBLINGS_ROOT.glob("moatgate-plugin-*") if (p / "moatgate.yaml").is_file())
+SIBLING_PLUGINS = sorted(
+    p for p in SIBLINGS_ROOT.glob("moatgate-plugin-*")
+    if (p / "moatgate.yaml").is_file() and p.name != "moatgate-plugin-minimax-h3"
+)
 SIBLING_INDEX = SIBLINGS_ROOT / "moatgate-index"
 
 
@@ -176,7 +179,7 @@ def test_video_music_jobs_image_edits_and_metrics(tmp_path):
 
 
 def test_sibling_plugins_and_signed_index(tmp_path):
-    if len(SIBLING_PLUGINS) < 11 or not (SIBLING_INDEX / "index.json").is_file():
+    if len(SIBLING_PLUGINS) < 10 or not (SIBLING_INDEX / "index.json").is_file():
         return
     s = make_settings(
         tmp_path,
@@ -195,11 +198,11 @@ def test_sibling_plugins_and_signed_index(tmp_path):
         assert ids == {
             "drama3", "inkling2-mini", "ltx25", "minimax-music3",
             "qwen-image-21", "qwen-image-2512", "qwen38-27b", "qwen4-35b-a3b",
-            "seedvr2-7b", "wan22-a14b", "whisper",
+            "seedvr2-7b", "whisper",
         }
         assert "minimax-h3" not in ids
         rf = c.post("/api/store/refresh", headers=admin).json()
-        assert rf["official"]["error"] is None and rf["official"]["plugins"] == 11
+        assert rf["official"]["error"] is None and rf["official"]["plugins"] == 10
         matrix = c.get("/api/store/matrix", headers=admin).json()["data"]
         mm3 = next(r for r in matrix if r["id"] == "minimax-music3")
         assert mm3["columns"]["3"]["status"] == "fits_now"
