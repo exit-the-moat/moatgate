@@ -8,10 +8,13 @@ beginning of one, then buffers the call and emits it once the closing tag arrive
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from dataclasses import dataclass
 
 OPEN, CLOSE = "<tool_call>", "</tool_call>"
+_XML_FN_RE = re.compile(r"<function=([^>\s]+)>([\s\S]*?)(?:</function>|\Z)")
+_XML_PARAM_RE = re.compile(r"<parameter=([^>\s]+)>\r?\n?([\s\S]*?)\r?\n?</parameter>")
 
 
 @dataclass
@@ -25,20 +28,38 @@ class ToolCall:
         return ToolCall("call_" + uuid.uuid4().hex[:24], name, arguments)
 
 
-def _parse_call(body: str) -> ToolCall | None:
-    try:
-        d = json.loads(body.strip())
-    except json.JSONDecodeError:
-        return None
-    if not isinstance(d, dict) or "name" not in d:
-        return None
-    args = d.get("arguments", d.get("parameters", {}))
-    if isinstance(args, str):
+def _coerce_xml_param(raw: str):
+    s = raw.strip()
+    if s and (s[0] in '{["-' or s[0].isdigit() or s in ("true", "false", "null")):
         try:
-            args = json.loads(args)
+            return json.loads(s)
         except json.JSONDecodeError:
-            args = {"_raw": args}
-    return ToolCall.new(str(d["name"]), args if isinstance(args, dict) else {"value": args})
+            pass
+    return raw
+
+
+def _parse_call(body: str) -> ToolCall | None:
+    stripped = body.strip()
+    try:
+        d = json.loads(stripped)
+        if isinstance(d, dict) and "name" in d:
+            args = d.get("arguments", d.get("parameters", {}))
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except json.JSONDecodeError:
+                    args = {"_raw": args}
+            return ToolCall.new(str(d["name"]), args if isinstance(args, dict) else {"value": args})
+    except json.JSONDecodeError:
+        pass
+
+    m = _XML_FN_RE.search(stripped)
+    if not m:
+        return None
+    name = m.group(1).strip()
+    inner = m.group(2)
+    args = {pm.group(1).strip(): _coerce_xml_param(pm.group(2)) for pm in _XML_PARAM_RE.finditer(inner)}
+    return ToolCall.new(name, args)
 
 
 def parse_text(text: str) -> tuple[str, list[ToolCall]]:

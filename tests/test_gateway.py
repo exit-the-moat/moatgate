@@ -29,6 +29,18 @@ def test_toolparse_stream_and_holdback():
     assert out[1][1].name == "get_weather" and out[1][1].arguments == {"city": "Bonn"}
     text, calls = parse_text('a <tool_call>{"name": "x", "arguments": "{\\"k\\": 1}"}</tool_call>')
     assert text == "a" and calls[0].arguments == {"k": 1}
+    xml_call = (
+        '<think>let me check</think>\n<tool_call>\n<function=read_file>\n'
+        '<parameter=path>\nsrc/main.py\n</parameter>\n'
+        '<parameter=limit>\n42\n</parameter>\n'
+        '</function>\n</tool_call>'
+    )
+    xt, xc = parse_text(xml_call)
+    assert xt == "<think>let me check</think>" and len(xc) == 1
+    assert xc[0].name == "read_file" and xc[0].arguments == {"path": "src/main.py", "limit": 42}
+    px = StreamParser()
+    xout = px.feed(xml_call[:28]) + px.feed(xml_call[28:]) + px.finish()
+    assert any(k == "tool" and v.name == "read_file" and v.arguments["limit"] == 42 for k, v in xout)
 
 
 def test_stopwatcher():
