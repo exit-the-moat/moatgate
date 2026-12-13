@@ -48,39 +48,90 @@ class Gateway:
         self.core = core
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=None))
         self._rr: dict[str, int] = {}
-        self._prefix_owner: dict[str, dict[str, str]] = {}
+        self._conv_owner: dict[str, dict[str, str]] = {}
+        self._prefix_owner = self._conv_owner
+        self._inflight_tokens: dict[str, int] = {}
+        self._assigned_convs: dict[str, int] = {}
         self.prefix_hits: int = 0
         self.prefix_misses: int = 0
 
     def prefix_stats(self) -> dict:
         total = self.prefix_hits + self.prefix_misses
+        tracked = sum(len(v) for v in self._conv_owner.values())
         return {
             "hits": self.prefix_hits,
             "misses": self.prefix_misses,
             "hit_rate": round(self.prefix_hits / total, 3) if total else 0.0,
-            "tracked_prefixes": sum(len(v) for v in self._prefix_owner.values()),
+            "tracked_prefixes": tracked,
+            "tracked_convs": tracked,
+            "assigned_convs": dict(self._assigned_convs),
+            "inflight_tokens": dict(self._inflight_tokens),
+        }
+
+    @staticmethod
+    def _canon_content(content: Any) -> str:
+        if content is None:
+            return ""
+        if isinstance(content, str):
+            return content
+        return json.dumps(content, sort_keys=True, ensure_ascii=False)
+
+    @classmethod
+    def context_route_info(
+        cls,
+        messages: Any = None,
+        system: Any = None,
+        tools: Any = None,
+        extra: str = "",
+    ) -> dict[str, Any]:
+        """Compute immutable conversation key (system/tools + full 1st non-system turn) and token pressure."""
+        sys_parts: list[str] = []
+        total_chars = 0
+        if system:
+            sys_s = cls._canon_content(system)
+            sys_parts.append(f"system:{sys_s}")
+            total_chars += len(sys_s)
+        if tools:
+            tools_s = json.dumps(tools, sort_keys=True, ensure_ascii=False)
+            sys_parts.append(f"tools:{tools_s}")
+            total_chars += len(tools_s)
+
+        first_non_sys: str | None = None
+        saw_non_sys = False
+        if isinstance(messages, list):
+            for msg in messages:
+                if not isinstance(msg, dict):
+                    continue
+                role = str(msg.get("role", "user")).strip()
+                content_s = cls._canon_content(msg.get("content", ""))
+                total_chars += len(content_s) + 12
+                if role in ("system", "developer") and not saw_non_sys:
+                    sys_parts.append(f"system:{content_s}")
+                else:
+                    if not saw_non_sys:
+                        first_non_sys = f"{role}:{content_s}"
+                    saw_non_sys = True
+
+        sys_raw = "|".join(sys_parts).strip()
+        sys_key = hashlib.sha1(sys_raw.encode("utf-8", errors="ignore")).hexdigest()[:16] if sys_raw else None
+
+        conv_parts = list(sys_parts)
+        if first_non_sys is not None:
+            conv_parts.append(first_non_sys)
+        if extra:
+            conv_parts.append(str(extra))
+        conv_raw = "|".join(conv_parts).strip()
+        conv_key = hashlib.sha1(conv_raw.encode("utf-8", errors="ignore")).hexdigest()[:16] if conv_raw else None
+        return {
+            "sys_key": sys_key,
+            "conv_key": conv_key,
+            "est_tokens": max(1, total_chars // 4) if total_chars > 0 else 0,
         }
 
     @staticmethod
     def prefix_hash(messages: Any = None, system: Any = None, extra: str = "") -> str | None:
-        """Compute a short deterministic hash of system prompt + first user turn for KV-cache affinity."""
-        parts: list[str] = []
-        if system:
-            parts.append(system if isinstance(system, str) else json.dumps(system, sort_keys=True))
-        if isinstance(messages, list):
-            for msg in messages[:3]:
-                if isinstance(msg, dict):
-                    role = msg.get("role", "")
-                    content = msg.get("content", "")
-                    if isinstance(content, list):
-                        content = json.dumps(content, sort_keys=True)
-                    parts.append(f"{role}:{str(content)[:512]}")
-        if extra:
-            parts.append(extra[:256])
-        raw = "|".join(parts).strip()
-        if not raw:
-            return None
-        return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        """Compute deterministic conversation key (system prompt + full first non-system turn)."""
+        return Gateway.context_route_info(messages=messages, system=system, extra=extra)["conv_key"]
 
     async def aclose(self) -> None:
         await self.http.aclose()
@@ -149,7 +200,8 @@ class Gateway:
         return list(cp.assignments) if cp else []
 
     async def resolve(self, requested: str, principal: Principal, modality: str | None = None,
-                      route: str | None = None, prefix_key: str | None = None) -> Target:
+                      route: str | None = None, prefix_key: str | None = None,
+                      route_info: dict[str, Any] | None = None) -> Target:
         name, p = self.lookup(requested, principal)
         if modality and p.manifest.modality != modality:
             raise APIError(400, "invalid_request_error", f"model '{name}' is a {p.manifest.modality} model and "
@@ -157,7 +209,7 @@ class Gateway:
         if route and route not in p.manifest.api and not (route == "POST /v1/messages" and
                                                           "POST /v1/chat/completions" in p.manifest.api):
             raise APIError(400, "invalid_request_error", f"model '{name}' does not offer {route}", param="model")
-        inst = self.pick(name, prefix_key=prefix_key)
+        inst = self.pick(name, prefix_key=prefix_key, route_info=route_info)
         if inst:
             return Target(name, p, inst)
         ctl = self.core.controller
@@ -204,63 +256,96 @@ class Gateway:
                            anthropic_status=529)
         return Target(name, p, inst)
 
-    def pick(self, name: str, prefix_key: str | None = None) -> Instance | None:
-        """Prefix-aware + least-loaded routing across ready replicas (supports copies mode)."""
-        ready = [i for i in self.core.controller.instances_for_model(name) if i.accepting and i.state == "ready"]
+    def pick(self, name: str, prefix_key: str | None = None, *,
+             route_info: dict[str, Any] | None = None) -> Instance | None:
+        """Context- & load-aware sticky routing across ready replicas (keeps conversations on starting pair)."""
+        ready = sorted(
+            (i for i in self.core.controller.instances_for_model(name) if i.accepting and i.state == "ready"),
+            key=lambda i: i.key,
+        )
         if not ready:
             return None
-        if prefix_key and len(ready) > 1:
-            by_key = {i.key: i for i in ready}
-            min_load = min(i.inflight + i.waiting for i in ready)
-            owners = self._prefix_owner.setdefault(name, {})
-            preferred_key = owners.get(prefix_key)
+
+        conv_key = (route_info or {}).get("conv_key") or prefix_key
+        owners = self._conv_owner.setdefault(name, {})
+        by_key = {i.key: i for i in ready}
+
+        if conv_key:
+            preferred_key = owners.get(conv_key)
             if preferred_key and preferred_key in by_key:
                 pref = by_key[preferred_key]
-                # Stick to the same replica if it isn't much busier than alternatives or has queue room.
-                if (pref.inflight + pref.waiting) <= min_load + 1:
-                    self.prefix_hits += 1
+                if pref.waiting < pref.topology.queue_depth:
+                    if len(ready) > 1:
+                        self.prefix_hits += 1
                     return pref
-            self.prefix_misses += 1
+            if preferred_key:
+                self._assigned_convs[preferred_key] = max(0, self._assigned_convs.get(preferred_key, 1) - 1)
+                owners.pop(conv_key, None)
+            if len(ready) > 1:
+                self.prefix_misses += 1
+
         n = self._rr.get(name, 0)
         self._rr[name] = n + 1
-        ready.sort(key=lambda i: (i.inflight + i.waiting))
-        best = [i for i in ready if i.inflight + i.waiting == ready[0].inflight + ready[0].waiting]
-        chosen = best[n % len(best)]
-        if prefix_key:
-            owners = self._prefix_owner.setdefault(name, {})
-            if len(owners) > 1000:
-                owners.clear()
-            owners[prefix_key] = chosen.key
+        k_len = len(ready)
+        _, chosen = min(
+            enumerate(ready),
+            key=lambda pair: (
+                pair[1].inflight + pair[1].waiting,
+                self._inflight_tokens.get(pair[1].key, 0),
+                self._assigned_convs.get(pair[1].key, 0),
+                (pair[0] - n) % k_len,
+            ),
+        )
+
+        if conv_key:
+            while len(owners) >= 2048:
+                old_k = next(iter(owners))
+                old_inst_key = owners.pop(old_k)
+                self._assigned_convs[old_inst_key] = max(0, self._assigned_convs.get(old_inst_key, 1) - 1)
+            owners[conv_key] = chosen.key
+            self._assigned_convs[chosen.key] = self._assigned_convs.get(chosen.key, 0) + 1
         return chosen
 
     # ------------------------------------------------------------------ admission
-    async def acquire(self, inst: Instance) -> None:
+    async def acquire(self, inst: Instance, est_tokens: int = 0) -> None:
         if not inst.accepting:
             raise overloaded(f"'{inst.key}' is draining for a plan switch", 30, queue_full=False)
         if inst.sem.locked() and inst.waiting >= inst.topology.queue_depth:
             raise overloaded(f"queue for '{inst.key}' is full ({inst.topology.max_concurrency} running, "
                              f"{inst.waiting} waiting)", 5, queue_full=True)
+        tok = max(0, int(est_tokens))
         inst.waiting += 1
+        if tok:
+            self._inflight_tokens[inst.key] = self._inflight_tokens.get(inst.key, 0) + tok
         try:
             await inst.sem.acquire()
+        except BaseException:
+            if tok:
+                self._inflight_tokens[inst.key] = max(0, self._inflight_tokens.get(inst.key, 0) - tok)
+            raise
         finally:
             inst.waiting -= 1
         if not inst.accepting:
+            if tok:
+                self._inflight_tokens[inst.key] = max(0, self._inflight_tokens.get(inst.key, 0) - tok)
             inst.sem.release()
             raise overloaded(f"'{inst.key}' started draining while the request waited", 30, queue_full=False)
         inst.inflight += 1
 
-    def release(self, inst: Instance) -> None:
+    def release(self, inst: Instance, est_tokens: int = 0) -> None:
+        tok = max(0, int(est_tokens))
+        if tok:
+            self._inflight_tokens[inst.key] = max(0, self._inflight_tokens.get(inst.key, 0) - tok)
         inst.inflight -= 1
         inst.sem.release()
 
     @contextlib.asynccontextmanager
-    async def slot(self, inst: Instance):
-        await self.acquire(inst)
+    async def slot(self, inst: Instance, est_tokens: int = 0):
+        await self.acquire(inst, est_tokens=est_tokens)
         try:
             yield
         finally:
-            self.release(inst)
+            self.release(inst, est_tokens=est_tokens)
 
     # ------------------------------------------------------------------ runner calls
     async def post_json(self, inst: Instance, path: str, body: dict[str, Any]) -> httpx.Response:

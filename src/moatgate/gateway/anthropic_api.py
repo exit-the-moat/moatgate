@@ -190,14 +190,17 @@ async def messages(request: Request, p: Principal = Depends(get_principal)):
     if mt < 1:
         raise APIError(400, "invalid_request_error", "max_tokens must be at least 1", param="max_tokens")
     g = gw(request)
-    prefix_key = Gateway.prefix_hash(body.get("messages"), body.get("system"))
-    t = await g.resolve(model, p, "chat", "POST /v1/messages", prefix_key=prefix_key)
+    route_tools = None if (body.get("tool_choice") or {}).get("type") == "none" else body.get("tools")
+    route_info = Gateway.context_route_info(body.get("messages"), body.get("system"), tools=route_tools)
+    est_tokens = int(route_info["est_tokens"])
+    t = await g.resolve(model, p, "chat", "POST /v1/messages",
+                        prefix_key=route_info["conv_key"], route_info=route_info)
     req, ctx = to_openai(body, t, warnings)
     apply_sampling(req, t, model_settings(g.core.db, t.name)["sampling_policy_anthropic"], warnings)
     cap_tokens(req, t)
     inst = t.instance
     if not body.get("stream"):
-        async with g.slot(inst):
+        async with g.slot(inst, est_tokens=est_tokens):
             resp = await g.post_json(inst, "/v1/chat/completions", req)
         if resp.status_code >= 400:
             raise g.runner_error(resp)
@@ -205,8 +208,9 @@ async def messages(request: Request, p: Principal = Depends(get_principal)):
 
     req["stream"] = True
     req["stream_options"] = {"include_usage": True}
-    await g.acquire(inst)
-    return StreamingResponse(stream_messages(g, t, req, ctx, request=request), media_type="text/event-stream",
+    await g.acquire(inst, est_tokens=est_tokens)
+    return StreamingResponse(stream_messages(g, t, req, ctx, request=request, est_tokens=est_tokens),
+                             media_type="text/event-stream",
                              headers={**warn_headers(warnings), "cache-control": "no-cache"})
 
 
@@ -249,7 +253,8 @@ def _ev(typ: str, data: dict) -> str:
     return f"event: {typ}\ndata: {json.dumps({'type': typ, **data})}\n\n"
 
 
-async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: Request | None = None):
+async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: Request | None = None,
+                          est_tokens: int = 0):
     """Messages SSE order: message_start, (content_block_start, *_delta, content_block_stop)*, message_delta,
     message_stop; ping events while the local prefill runs (a 32k prompt takes seconds to the first token)."""
     inst = t.instance
@@ -390,7 +395,7 @@ async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: 
         r = resp_holder.get("r")
         if r is not None:
             await r.aclose()
-        g.release(inst)
+        g.release(inst, est_tokens=est_tokens)
 
 
 async def count_tokens(request: Request, p: Principal = Depends(get_principal)):

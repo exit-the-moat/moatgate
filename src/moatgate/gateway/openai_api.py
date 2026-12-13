@@ -85,8 +85,11 @@ async def chat_completions(request: Request, p: Principal = Depends(get_principa
     model = require(body, "model", str)
     msgs = require(body, "messages", list)
     g = gw(request)
-    prefix_key = Gateway.prefix_hash(msgs)
-    t = await g.resolve(model, p, "chat", "POST /v1/chat/completions", prefix_key=prefix_key)
+    route_tools = None if body.get("tool_choice") == "none" else body.get("tools")
+    route_info = Gateway.context_route_info(msgs, tools=route_tools)
+    est_tokens = int(route_info["est_tokens"])
+    t = await g.resolve(model, p, "chat", "POST /v1/chat/completions",
+                        prefix_key=route_info["conv_key"], route_info=route_info)
     warnings: list[str] = []
     apply_sampling(body, t, model_settings(g.core.db, t.name)["sampling_policy_openai"], warnings)
     if "max_completion_tokens" in body and "max_tokens" not in body:
@@ -97,7 +100,7 @@ async def chat_completions(request: Request, p: Principal = Depends(get_principa
         and body.get("tool_choice") != "none"
     inst = t.instance
     if not body.get("stream"):
-        async with g.slot(inst):
+        async with g.slot(inst, est_tokens=est_tokens):
             resp = await g.post_json(inst, "/v1/chat/completions", body)
         if resp.status_code >= 400:
             raise g.runner_error(resp)
@@ -114,17 +117,17 @@ async def chat_completions(request: Request, p: Principal = Depends(get_principa
                     ch["finish_reason"] = "tool_calls"
         return JSONResponse(data, headers=warn_headers(warnings))
 
-    await g.acquire(inst)
+    await g.acquire(inst, est_tokens=est_tokens)
     try:
         req = g.http.build_request("POST", inst.base_url + "/v1/chat/completions", json=body)
         resp = await g.http.send(req, stream=True)
     except Exception:
-        g.release(inst)
+        g.release(inst, est_tokens=est_tokens)
         raise
     if resp.status_code >= 400:
         await resp.aread()
         await resp.aclose()
-        g.release(inst)
+        g.release(inst, est_tokens=est_tokens)
         raise g.runner_error(resp)
 
     async def gen():
@@ -173,7 +176,7 @@ async def chat_completions(request: Request, p: Principal = Depends(get_principa
                                                    "type": "server_error"}}) + "\n\n"
         finally:
             await resp.aclose()
-            g.release(inst)
+            g.release(inst, est_tokens=est_tokens)
 
     return StreamingResponse(gen(), media_type="text/event-stream", headers=warn_headers(warnings))
 
