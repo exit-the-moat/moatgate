@@ -146,6 +146,15 @@ class Gateway:
     async def aclose(self) -> None:
         await self.http.aclose()
 
+    def _hosted_service_blocked(self, p: Plugin) -> bool:
+        if p.manifest.licence.hosted_service != "notice":
+            return False
+        row = self.core.db.one(
+            "SELECT only_me, operator_terms_accepted FROM licence_notices WHERE plugin_id=?",
+            (p.id,),
+        )
+        return not (row and row["operator_terms_accepted"] and not row["only_me"])
+
     # ------------------------------------------------------------------ lookup
     def lookup(self, requested: str, principal: Principal) -> tuple[str, Plugin]:
         reg = self.core.registry
@@ -162,6 +171,24 @@ class Gateway:
         if not principal.allows_model(name, p.manifest.modality):
             raise APIError(403, "permission_error", f"this API key is not allowed to use model '{name}'",
                            param="model")
+        if not principal.is_admin:
+            if self._hosted_service_blocked(p):
+                raise APIError(
+                    428,
+                    "precondition_required",
+                    f"{p.manifest.display_name} carries a hosted-service notice: operator hosted-service terms "
+                    f"have not been accepted for non-admin use (POST /api/licences/{p.id}/acknowledge).",
+                    param="model",
+                    extra={"plugin": p.id, "licence": p.manifest.licence.model_dump()},
+                )
+            st = model_settings(self.core.db, name)
+            if st.get("allowed_for") == "local":
+                raise APIError(
+                    403,
+                    "permission_error",
+                    f"model '{name}' is restricted to local admin use (allowed_for=local)",
+                    param="model",
+                )
         return name, p
 
     def listable_names(self, principal: Principal | None = None, modality: str | None = None) -> list[str]:
@@ -170,12 +197,17 @@ class Gateway:
         for p in self.core.registry.plugins.values():
             if modality and p.manifest.modality != modality:
                 continue
+            if principal and not principal.is_admin and self._hosted_service_blocked(p):
+                continue
             for n in p.manifest.model_names:
                 if principal and not principal.allows_model(n, p.manifest.modality):
                     continue
+                st = model_settings(self.core.db, n)
+                if principal and not principal.is_admin and st.get("allowed_for") == "local":
+                    continue
                 if any(i.accepting and i.state == "ready" for i in self.core.controller.instances_for_model(n)):
                     out.append(n)
-                elif model_settings(self.core.db, n)["load_on_demand"] and self._on_demand_assignment(p, n):
+                elif st["load_on_demand"] and self._on_demand_assignment(p, n):
                     out.append(n)
         return out
 

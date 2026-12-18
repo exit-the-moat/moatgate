@@ -125,6 +125,38 @@ class Downloads:
             return False
         return False
 
+    def _quantize_info(self, repo: str, revision: str) -> tuple[str, dict] | None:
+        """Return (plugin_id, quantize_dict) if any installed plugin declares a quantize step for repo@revision."""
+        for p in self.reg.plugins.values():
+            for w in p.manifest.models:
+                if w.repo == repo and w.revision == revision and w.quantize:
+                    q = w.quantize.model_dump()
+                    subdir = q.get("cache_subdir") or (w.local_name or repo.split("/")[-1])
+                    q["_out_dir"] = self.s.cache_dir / p.id / subdir
+                    return p.id, q
+        return None
+
+    def _is_quantized_on_disk(self, repo: str, revision: str) -> bool:
+        """True if repo@revision needs no local quantize step, or its quantized output marker is complete."""
+        info = self._quantize_info(repo, revision)
+        if not info:
+            return True
+        _pid, q = info
+        out_dir: Path = q["_out_dir"]
+        if self.s.fake:
+            return (out_dir / "QUANTIZED.txt").is_file()
+        if (out_dir / ".partial").exists():
+            return False
+        if (out_dir / ".quantized_ok").is_file():
+            return True
+        try:
+            if not out_dir.is_dir():
+                return False
+            with os.scandir(out_dir) as it:
+                return any(not e.name.startswith(".") for e in it)
+        except OSError:
+            return False
+
     def reconcile(self) -> int:
         """Discover pre-existing non-empty model snapshots under models_dir without forcing re-download.
 
@@ -141,10 +173,10 @@ class Downloads:
                 seen.add(k)
                 if k in self._tasks and not self._tasks[k].done():
                     continue
-                r = self.db.one("SELECT state FROM downloads WHERE key=?", (k,))
-                if r and r["state"] in ("downloading", "verifying", "quantizing", "downloaded"):
+                r = self.db.one("SELECT state, error FROM downloads WHERE key=?", (k,))
+                if r and (r["state"] in ("downloading", "verifying", "quantizing", "downloaded", "failed") or r["error"]):
                     continue
-                if self._has_weights_on_disk(w.repo, w.revision):
+                if self._has_weights_on_disk(w.repo, w.revision) and self._is_quantized_on_disk(w.repo, w.revision):
                     self._set(w.repo, w.revision, "downloaded", 1.0, None)
                     self._archive_licences(w.repo, w.revision, self.path(w.repo, w.revision))
                     self.db.event("download.reconciled", {"repo": w.repo, "revision": w.revision})
@@ -177,11 +209,16 @@ class Downloads:
         r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
         active = k in self._tasks and not self._tasks[k].done()
         has_disk = self._has_weights_on_disk(repo, revision)
+        quant_ok = self._is_quantized_on_disk(repo, revision)
         if not active:
             if r and r["state"] == "downloaded" and not has_disk:
                 self.db.execute("DELETE FROM downloads WHERE key=?", (k,))
                 r = None
-            elif (not r or r["state"] in ("not_downloaded", "failed")) and has_disk:
+            elif (
+                (not r or (r["state"] == "not_downloaded" and not r["error"]))
+                and has_disk
+                and quant_ok
+            ):
                 self._set(repo, revision, "downloaded", 1.0, None)
                 r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
         acc = self.db.one("SELECT principal, ts, licence FROM licence_acceptances WHERE repo=? AND revision=? "
@@ -190,6 +227,7 @@ class Downloads:
         return {
             "state": st_name,
             "on_disk": has_disk,
+            "quantized": quant_ok,
             "progress": r["progress"] if r else 0.0,
             "error": r["error"] if r else None,
             "licence_accepted": {"by": acc["principal"], "ts": acc["ts"], "licence": acc["licence"]} if acc else None,
@@ -215,6 +253,8 @@ class Downloads:
             st = self.state(w.repo, w.revision)
             if st["state"] != "downloaded":
                 missing.append(f"{w.repo} ({st['state'].replace('_', ' ')})")
+            elif w.quantize and not self._is_quantized_on_disk(w.repo, w.revision):
+                missing.append(f"{w.repo} (quantize incomplete)")
             elif not st["licence_accepted"]:
                 missing.append(f"{w.repo} (licence not accepted)")
         return (not missing), ("weights missing: " + ", ".join(missing)) if missing else ""
@@ -261,7 +301,7 @@ class Downloads:
             raise APIError(400, "invalid_request_error", f"{repo}@{revision} does not declare a local quantize step")
         if e["state"] in ("downloading", "verifying", "quantizing"):
             return e
-        if e["state"] != "downloaded" or not self.path(repo, revision).exists():
+        if not self._has_weights_on_disk(repo, revision):
             raise APIError(409, "invalid_request_error", f"download {repo}@{revision} from Hugging Face first")
         self.db.event("download.quantize.start", {"repo": repo, "revision": revision}, principal)
         self._set(repo, revision, "quantizing", 0.0)
@@ -336,8 +376,10 @@ class Downloads:
         subdir = q.get("cache_subdir") or (e.get("local_name") or repo.split("/")[-1])
         out_dir = self.s.cache_dir / pl.id / subdir
         out_dir.mkdir(parents=True, exist_ok=True)
+        (out_dir / ".quantized_ok").unlink(missing_ok=True)
         self._set(repo, revision, "quantizing", 0.0)
         if self.s.fake:
+            (out_dir / "QUANTIZED.txt").unlink(missing_ok=True)
             steps = 10
             for i in range(1, steps + 1):
                 await asyncio.sleep(0.08 * self.s.fake_speed)
@@ -345,6 +387,8 @@ class Downloads:
             (out_dir / "QUANTIZED.txt").write_text(
                 f"fake local quantize ({q.get('format', 'bf4')}) for {repo}@{revision}\n", encoding="utf-8")
             return
+        partial_marker = out_dir / ".partial"
+        partial_marker.write_text("quantizing\n", encoding="utf-8")
         entry = list(q.get("entry") or [])
         if not entry:
             raise RuntimeError(f"quantize entry missing for {repo}")
@@ -425,6 +469,8 @@ class Downloads:
             raise asyncio.CancelledError()
         if rc != 0:
             raise RuntimeError(f"local quantize exited {rc}: {' | '.join(tail[-5:])}")
+        partial_marker.unlink(missing_ok=True)
+        (out_dir / ".quantized_ok").write_text(f"{repo}@{revision}\n", encoding="utf-8")
 
     async def _fake(self, repo: str, revision: str, e: dict) -> None:
         steps = 20
@@ -610,6 +656,19 @@ class Downloads:
         return active
 
     def delete(self, repo: str, revision: str, in_use: bool) -> None:
+        if (
+            not isinstance(repo, str) or not isinstance(revision, str)
+            or not repo or not revision
+            or "\\" in repo or "\\" in revision
+            or ".." in repo or ".." in revision
+            or repo.startswith("/") or revision.startswith("/")
+        ):
+            raise APIError(400, "invalid_request_error", "invalid repo or revision")
+        root = self.s.models_dir.resolve()
+        raw_p = self.path(repo, revision)
+        p = raw_p.resolve()
+        if p == root or not p.is_relative_to(root):
+            raise APIError(400, "invalid_request_error", "invalid model path")
         if in_use:
             raise APIError(409, "invalid_request_error", f"{repo} is used by a running instance; stop it first")
         k = dl_key(repo, revision)
@@ -625,10 +684,15 @@ class Downloads:
             if not bg.is_set():
                 raise APIError(409, "invalid_request_error",
                                f"{repo} background download/quantize thread is still stopping; try again shortly")
+        if not self.find_declared(repo, revision):
+            raise APIError(404, "not_found_error", f"{repo}@{revision} is not declared by any installed plugin")
         self._bg_events.pop(k, None)
         self._cancel_events.pop(k, None)
-        p = self.path(repo, revision)
-        if p.exists():
+        if raw_p.is_symlink():
+            raw_p.unlink()
+        elif p.exists():
+            if p == root or not p.is_relative_to(root):
+                raise APIError(400, "invalid_request_error", "invalid model path")
             shutil.rmtree(p)
         self.db.execute("DELETE FROM downloads WHERE key=?", (k,))
         self.db.event("download.delete", {"repo": repo, "revision": revision})

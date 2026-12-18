@@ -39,9 +39,10 @@ def totp_code(secret: str, ts: float | None = None, period: int = 30, digits: in
 def verify_totp(secret: str, code: str, *, window: int = 1, last_step: int | None = None,
                 ts: float | None = None, period: int = 30, digits: int = 6) -> int | None:
     """Verify a 6-digit TOTP code within ``+-window`` time steps, rejecting replay of ``last_step`` or earlier."""
-    clean = "".join(ch for ch in (code or "") if ch.isdigit())
+    clean = "".join(ch for ch in (code or "") if ch in "0123456789")
     if len(clean) != digits:
         return None
+    clean_bytes = clean.encode("utf-8")
     t = time.time() if ts is None else float(ts)
     now_step = int(t // period)
     for offset in range(-window, window + 1):
@@ -51,7 +52,7 @@ def verify_totp(secret: str, code: str, *, window: int = 1, last_step: int | Non
         if last_step is not None and step <= last_step:
             continue
         expected = hotp_code(secret, step, digits=digits)
-        if hmac.compare_digest(clean, expected):
+        if hmac.compare_digest(clean_bytes, expected.encode("utf-8")):
             return step
     return None
 

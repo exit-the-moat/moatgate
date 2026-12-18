@@ -429,7 +429,26 @@ def _save_image_outputs(data: dict, g: Gateway, base: str, fmt: str, *, model: s
     return data
 
 
+def _require_write(p: Principal) -> None:
+    if not p.can_write:
+        raise APIError(403, "permission_error", "viewer role is read-only")
+
+
+def _strip_internal_job_keys(obj: Any) -> Any:
+    """Defense-in-depth: strip client-supplied keys starting with '_' or ending with '_path'."""
+    if isinstance(obj, dict):
+        return {
+            k: _strip_internal_job_keys(v)
+            for k, v in obj.items()
+            if not (isinstance(k, str) and (k.startswith("_") or k.lower().endswith("_path")))
+        }
+    if isinstance(obj, list):
+        return [_strip_internal_job_keys(x) for x in obj]
+    return obj
+
+
 async def images(request: Request, p: Principal = Depends(get_principal)):
+    _require_write(p)
     body = await json_body(request)
     require(body, "prompt", str)
     g = gw(request)
@@ -450,6 +469,7 @@ async def images(request: Request, p: Principal = Depends(get_principal)):
 
 
 async def image_edits(request: Request, p: Principal = Depends(get_principal)):
+    _require_write(p)
     ct = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in ct:
         form = await request.form()
@@ -498,8 +518,7 @@ async def image_edits(request: Request, p: Principal = Depends(get_principal)):
 
 # ---------------------------------------------------------------------------------------------------- video & music jobs
 async def _submit_job(kind: str, request: Request, p: Principal):
-    if not p.can_write:
-        raise APIError(403, "permission_error", "viewer role is read-only")
+    _require_write(p)
     ct = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in ct:
         form = await request.form()
@@ -527,6 +546,7 @@ async def _submit_job(kind: str, request: Request, p: Principal):
                 pass
     else:
         body = await json_body(request)
+    body = _strip_internal_job_keys(body)
     model = require(body, "model", str)
     route = "POST /v1/videos" if kind == "video" else "POST /v1/audio/music"
     if kind == "video":
@@ -573,8 +593,7 @@ async def get_video(job_id: str, request: Request, p: Principal = Depends(get_pr
 
 
 async def delete_video(job_id: str, request: Request, p: Principal = Depends(get_principal)):
-    if not p.can_write:
-        raise APIError(403, "permission_error", "viewer role is read-only")
+    _require_write(p)
     job = gw(request).core.jobs.get(job_id, "video")
     _check_job_access(job, "video", job_id, p)
     return gw(request).core.jobs.cancel(job_id, "video")
@@ -598,8 +617,7 @@ async def get_music(job_id: str, request: Request, p: Principal = Depends(get_pr
 
 
 async def delete_music(job_id: str, request: Request, p: Principal = Depends(get_principal)):
-    if not p.can_write:
-        raise APIError(403, "permission_error", "viewer role is read-only")
+    _require_write(p)
     job = gw(request).core.jobs.get(job_id, "music")
     _check_job_access(job, "music", job_id, p)
     return gw(request).core.jobs.cancel(job_id, "music")

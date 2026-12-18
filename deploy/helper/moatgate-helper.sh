@@ -51,7 +51,8 @@ if [ "$(id -u)" = 0 ] && [ "$ENGINE" != fake ]; then
   chmod 700 "$STAGE_DIR" "$STATE_DIR"
 else
   STAGE_DIR="$(mktemp -d)"
-  STATE_DIR="$STAGE_DIR"
+  STATE_DIR="${MOATGATE_HELPER_STATE_DIR:-$STAGE_DIR}"
+  mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
   chmod 700 "$STAGE_DIR" 2>/dev/null || true
   trap 'rm -rf "$STAGE_DIR"' EXIT
 fi
@@ -208,19 +209,97 @@ PYEOF
 
 verify_digest() {  # verify_digest <version> <digest>: digest must be listed for that version in the signed index
   # INDEX_URL: comma-separated mirrors, tried in order (default: index.moatgate.app, then GitHub raw). The domain is only
-  # a pointer: the first index whose minisign signature verifies with $PUBKEY is used.
-  local version="$1" digest="$2" tmp url ok=0
+  # a pointer: the first index whose minisign signature verifies with $PUBKEY and passes rollback checks is used.
+  local version="$1" digest="$2" tmp url ok=0 ts_file="$STATE_DIR/last-release-ts"
   if [ "$ENGINE" = fake ] && [ -z "$INDEX_URL" ]; then return 0; fi
   tmp="$(mktemp -d "$STAGE_DIR/idx.XXXXXX")"
   command -v minisign >/dev/null || { rm -rf "$tmp"; echo "minisign not installed on the host"; return 1; }
   local urls="${INDEX_URL:-https://index.moatgate.app,https://raw.githubusercontent.com/exit-the-moat/moatgate-index/main}"
   for url in ${urls//,/ }; do
     url="${url%/}"
-    curl -fsSL "$url/index.json" -o "$tmp/index.json" && curl -fsSL "$url/index.json.minisig" -o "$tmp/index.json.minisig" \
-      && minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig" && { ok=1; break; }
-    echo "index mirror $url not usable (download or signature failed); trying the next" >&2
+    if curl -fsSL "$url/index.json" -o "$tmp/index.json" \
+      && curl -fsSL "$url/index.json.minisig" -o "$tmp/index.json.minisig" \
+      && minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig"; then
+      if "$PY" - "$tmp/index.json" "$tmp/index.json.minisig" "$ts_file" <<'PYEOF'
+import datetime, hashlib, json, os, re, sys, tempfile
+
+idx_path, sig_path, ts_file = sys.argv[1:4]
+raw = open(idx_path, "rb").read()
+raw_sha = hashlib.sha256(raw).hexdigest()
+lines = [l for l in open(sig_path, "r", encoding="utf-8").read().splitlines() if l.strip()]
+if len(lines) < 3 or not lines[2].startswith("trusted comment: "):
+    sys.stderr.write("index signature missing trusted comment\n")
+    sys.exit(1)
+tc = lines[2][len("trusted comment: "):]
+
+def parse_ts(s):
+    m = re.search(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})", s)
+    if m:
+        dt = datetime.datetime.fromisoformat(m.group(0).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp(), m.group(0)
+    m = re.search(r"\d{4}-\d{2}-\d{2}", s)
+    if m:
+        dt = datetime.datetime.strptime(m.group(0), "%Y-%m-%d").replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp(), m.group(0)
+    m = re.search(r"\btimestamp:(\d+)\b", s)
+    if m:
+        return float(int(m.group(1))), m.group(0)
+    return None
+
+parsed = parse_ts(tc)
+if parsed is None:
+    sys.stderr.write("index signature trusted comment missing timestamp: refused\n")
+    sys.exit(1)
+new_ts, new_raw = parsed
+
+if os.path.islink(ts_file):
+    sys.stderr.write(f"refusing symlink timestamp file: {ts_file}\n")
+    sys.exit(1)
+if os.path.isfile(ts_file):
+    try:
+        prev_txt = open(ts_file, "r", encoding="utf-8").read().strip()
+        prev = json.loads(prev_txt) if prev_txt.startswith("{") else None
+    except (OSError, ValueError):
+        prev = None
+    if isinstance(prev, dict) and isinstance(prev.get("ts"), (int, float)):
+        prev_ts = float(prev["ts"])
+        prev_raw = str(prev.get("raw_ts") or prev_ts)
+        prev_sha = prev.get("sha256")
+        if new_ts < prev_ts:
+            sys.stderr.write(f"index rollback refused ({new_raw} < {prev_raw})\n")
+            sys.exit(1)
+        if new_ts == prev_ts and prev_sha and raw_sha != prev_sha:
+            sys.stderr.write(f"index same-timestamp rollback refused ({new_raw})\n")
+            sys.exit(1)
+
+state_dir = os.path.dirname(ts_file)
+fd, staged = tempfile.mkstemp(prefix="last-release-ts.", dir=state_dir)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump({"ts": new_ts, "raw_ts": new_raw, "sha256": raw_sha}, f)
+    try:
+        os.chmod(staged, 0o600)
+    except OSError:
+        pass
+    os.replace(staged, ts_file)
+    staged = None
+finally:
+    if staged and os.path.exists(staged):
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+PYEOF
+      then
+        ok=1
+        break
+      fi
+    fi
+    echo "index mirror $url not usable (download, signature, or rollback check failed); trying the next" >&2
   done
-  [ "$ok" = 1 ] || { rm -rf "$tmp"; echo "no index mirror delivered a verified index"; return 1; }
+  [ "$ok" = 1 ] || { rm -rf "$tmp"; echo "no index mirror delivered a verified non-rollback index"; return 1; }
   if ! "$PY" - "$tmp/index.json" "$version" "$digest" <<'PYEOF'
 import json, sys
 idx, v, d = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]

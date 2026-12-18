@@ -91,6 +91,8 @@ function Chat({ state }: { state: StateInfo }) {
   useAutoModel(models, model, setModel);
   const convs = usePoll<{ data: ConversationSummary[] }>("/api/conversations?limit=50", 0);
   const [convId, setConvId] = useState<string | null>(null);
+  const activeConvRef = useRef<string | null>(null);
+  const chatGenRef = useRef(0);
   const [msgs, setMsgs] = useState<Msg[]>([]);
   const [input, setInput] = useState("");
   const [system, setSystem] = useState("You are a helpful coding assistant.");
@@ -108,8 +110,26 @@ function Chat({ state }: { state: StateInfo }) {
   const stt = modelsOf(state, "stt").find((m) => m.ready);
   const last = [...msgs].reverse().find((m) => m.role === "assistant");
 
+  function setActiveConv(id: string | null) {
+    activeConvRef.current = id;
+    setConvId(id);
+  }
+
+  function startNewChat() {
+    if (busy) return;
+    chatGenRef.current += 1;
+    setActiveConv(null);
+    setMsgs([]);
+    setErr(null);
+  }
+
   async function send(text: string) {
-    if (!text.trim() || !model) return;
+    if (busy || !text.trim() || !model) return;
+    const targetConvId = activeConvRef.current;
+    const sendGen = chatGenRef.current;
+    const sendModel = model;
+    const sendSystem = system;
+    const isCurrent = () => activeConvRef.current === targetConvId && chatGenRef.current === sendGen;
     setErr(null);
     const history: Msg[] = [...msgs, { role: "user", content: text }];
     setMsgs([...history, { role: "assistant", content: "" }]);
@@ -126,12 +146,12 @@ function Chat({ state }: { state: StateInfo }) {
     let prompt: number | undefined;
     try {
       const body: any = {
-        model,
+        model: sendModel,
         stream: true,
         stream_options: { include_usage: true },
         max_tokens: maxTokens,
         temperature: greedy ? 0 : temp,
-        messages: [...(system ? [{ role: "system", content: system }] : []), ...history.map((m) => ({ role: m.role, content: m.content }))],
+        messages: [...(sendSystem ? [{ role: "system", content: sendSystem }] : []), ...history.map((m) => ({ role: m.role, content: m.content }))],
       };
       if (thinking) body.chat_template_kwargs = { enable_thinking: true };
       const r = await apiRaw("/v1/chat/completions", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: ctrl.signal });
@@ -149,31 +169,40 @@ function Chat({ state }: { state: StateInfo }) {
           tokens++;
           content += d.content ?? "";
           think += d.reasoning_content ?? "";
-          setMsgs([...history, { role: "assistant", content, thinking: think }]);
+          if (isCurrent()) {
+            setMsgs([...history, { role: "assistant", content, thinking: think }]);
+          }
         }
       }
       const end = performance.now();
       const finalMsgs: Msg[] = [...history, { role: "assistant", content, thinking: think, stats: { ttft: (first - t0) / 1000, tokens, completionTokens, seconds: (end - (first || end)) / 1000, prompt } }];
-      setMsgs(finalMsgs);
-      saveConv(finalMsgs);
+      if (isCurrent()) {
+        setMsgs(finalMsgs);
+        saveConv(finalMsgs, targetConvId, sendGen, sendModel, sendSystem);
+      }
     } catch (e) {
-      if ((e as Error).name !== "AbortError") setErr((e as Error).message);
-      setMsgs([...history, { role: "assistant", content: content || "(no answer)", thinking: think }]);
+      if (isCurrent()) {
+        if ((e as Error).name !== "AbortError") setErr((e as Error).message);
+        setMsgs([...history, { role: "assistant", content: content || "(no answer)", thinking: think }]);
+      }
     } finally {
-      setBusy(false);
+      if (chatGenRef.current === sendGen) setBusy(false);
     }
   }
 
-  async function saveConv(nextMsgs: Msg[]) {
+  async function saveConv(nextMsgs: Msg[], targetConvId: string | null, sendGen: number, sendModel: string, sendSystem: string) {
     if (!nextMsgs.length) return;
+    if (activeConvRef.current !== targetConvId || chatGenRef.current !== sendGen) return;
     const firstUser = nextMsgs.find((m) => m.role === "user")?.content ?? "Chat";
     const title = firstUser.slice(0, 60) || "Chat";
     try {
-      if (convId) {
-        await api(`/api/conversations/${convId}`, { method: "PUT", body: { title, model, system_prompt: system, messages: nextMsgs } });
+      if (targetConvId) {
+        await api(`/api/conversations/${targetConvId}`, { method: "PUT", body: { title, model: sendModel, system_prompt: sendSystem, messages: nextMsgs } });
       } else {
-        const created = await api<{ id: string }>("/api/conversations", { body: { title, model, system_prompt: system, messages: nextMsgs } });
-        setConvId(created.id);
+        const created = await api<{ id: string }>("/api/conversations", { body: { title, model: sendModel, system_prompt: sendSystem, messages: nextMsgs } });
+        if (activeConvRef.current === null && chatGenRef.current === sendGen) {
+          setActiveConv(created.id);
+        }
       }
       convs.reload();
     } catch {
@@ -182,14 +211,17 @@ function Chat({ state }: { state: StateInfo }) {
   }
 
   async function loadConv(id: string) {
+    if (busy) return;
+    const loadGen = ++chatGenRef.current;
     try {
       const c = await api<{ id: string; model: string; system_prompt: string; messages: Msg[] }>(`/api/conversations/${id}`);
-      setConvId(c.id);
+      if (chatGenRef.current !== loadGen) return;
+      setActiveConv(c.id);
       if (c.model) setModel(c.model);
       if (c.system_prompt) setSystem(c.system_prompt);
       setMsgs(c.messages ?? []);
     } catch (e) {
-      setErr((e as Error).message);
+      if (chatGenRef.current === loadGen) setErr((e as Error).message);
     }
   }
 
@@ -328,12 +360,12 @@ function Chat({ state }: { state: StateInfo }) {
             System prompt
             <textarea rows={3} value={system} onChange={(e) => setSystem(e.target.value)} />
           </label>
-          <button className="btn btn-small" onClick={() => { setMsgs([]); setConvId(null); }}>New chat</button>
+          <button className="btn btn-small" disabled={busy} onClick={startNewChat}>New chat</button>
         </div>
         <div className="panel">
           <div className="row" style={{ justifyContent: "space-between" }}>
             <h2>Conversations</h2>
-            <button className="btn btn-small" onClick={() => { setMsgs([]); setConvId(null); }}>+ New</button>
+            <button className="btn btn-small" disabled={busy} onClick={startNewChat}>+ New</button>
           </div>
           <div className="col" style={{ gap: 6, maxHeight: 220, overflowY: "auto" }}>
             {(convs.data?.data ?? []).map((c) => (
@@ -341,6 +373,7 @@ function Chat({ state }: { state: StateInfo }) {
                 <button
                   className={`btn btn-small grow ${convId === c.id ? "btn-primary" : ""}`}
                   style={{ display: "block", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  disabled={busy}
                   onClick={() => loadConv(c.id)}
                   title={`${c.title} (${c.message_count} msgs)`}
                 >
@@ -348,7 +381,8 @@ function Chat({ state }: { state: StateInfo }) {
                 </button>
                 <button
                   className="btn btn-small btn-danger"
-                  onClick={() => api(`/api/conversations/${c.id}`, { method: "DELETE" }).then(() => { if (convId === c.id) { setConvId(null); setMsgs([]); } convs.reload(); })}
+                  disabled={busy}
+                  onClick={() => api(`/api/conversations/${c.id}`, { method: "DELETE" }).then(() => { if (activeConvRef.current === c.id) { chatGenRef.current += 1; setActiveConv(null); setMsgs([]); } convs.reload(); })}
                 >
                   ×
                 </button>

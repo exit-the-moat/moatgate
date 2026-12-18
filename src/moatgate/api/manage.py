@@ -395,7 +395,17 @@ async def cancel_download(body: DownloadBody, request: Request, p: Principal = D
 @router.post("/downloads/delete")
 async def delete_download(body: DownloadBody, request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
-    in_use = any(any(w.repo == body.repo for w in i.plugin.manifest.models) for i in c.controller.actual.values())
+    in_use = any(
+        w.repo == body.repo and w.revision == body.revision
+        for i in c.controller.actual.values()
+        for w in i.plugin.manifest.models
+    )
+    if not in_use and c.controller.busy and c.controller.current_switch is not None:
+        for a in c.controller.current_switch.plan.assignments:
+            pl = c.registry.get(a.plugin)
+            if pl and any(w.repo == body.repo and w.revision == body.revision for w in pl.manifest.models):
+                in_use = True
+                break
     c.downloads.delete(body.repo, body.revision, in_use)
     return {"ok": True}
 
@@ -419,7 +429,7 @@ class ModelSettings(BaseModel):
     load_on_demand: bool = False           # plan decision 4: per-model opt-in, default reject
     sampling_policy_openai: str = "reject"  # reject | clamp (force greedy + warning header)
     sampling_policy_anthropic: str = "clamp"
-    allowed_for: str = "local"              # local | organisation | anyone (licence flag; enforced in phase 6)
+    allowed_for: str | None = None          # None (unrestricted by setting) | local | organisation | anyone
 
 
 @router.put("/models/{name}/settings")
@@ -432,7 +442,9 @@ async def set_model_settings(name: str, body: ModelSettings, request: Request, p
                                                                            ("reject", "clamp"))):
         if getattr(body, f) not in allowed:
             raise APIError(400, "invalid_request_error", f"{f} must be one of {allowed}")
-    if body.allowed_for != "local" and pl.manifest.licence.hosted_service == "notice":
+    if body.allowed_for is not None and body.allowed_for not in ("local", "organisation", "anyone"):
+        raise APIError(400, "invalid_request_error", "allowed_for must be one of ('local', 'organisation', 'anyone')")
+    if body.allowed_for and body.allowed_for != "local" and pl.manifest.licence.hosted_service == "notice":
         n_row = c.db.one("SELECT operator_terms_accepted FROM licence_notices WHERE plugin_id=?", (pl.id,))
         if not (n_row and n_row["operator_terms_accepted"]):
             raise APIError(
@@ -441,10 +453,17 @@ async def set_model_settings(name: str, body: ModelSettings, request: Request, p
                 f"{pl.id} requires accepting hosted-service operator terms before setting allowed_for={body.allowed_for}",
                 extra={"plugin": pl.id, "licence": pl.manifest.licence.model_dump()},
             )
+    saved = body.model_dump(exclude_none=True)
+    if "allowed_for" not in body.model_fields_set:
+        existing_row = c.db.one("SELECT body FROM model_settings WHERE name=?", (name,))
+        if existing_row:
+            prev = json.loads(existing_row["body"])
+            if "allowed_for" in prev:
+                saved["allowed_for"] = prev["allowed_for"]
     c.db.execute("INSERT INTO model_settings(name,body) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body",
-                 (name, body.model_dump_json()))
-    c.db.event("model.settings", {"name": name, **body.model_dump()}, p.name)
-    return body.model_dump()
+                 (name, json.dumps(saved)))
+    c.db.event("model.settings", {"name": name, **saved}, p.name)
+    return saved
 
 
 @router.get("/telemetry")

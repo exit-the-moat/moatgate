@@ -7,6 +7,7 @@ are shown as "third-party index".
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import logging
@@ -14,6 +15,7 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
@@ -91,6 +93,7 @@ class IndexState:
     error: str | None = None
     trusted_comment: str | None = None
     source: str = ""
+    raw_sha256: str | None = None
 
 
 def _read(url: str, name: str) -> bytes:
@@ -142,9 +145,41 @@ def _read(url: str, name: str) -> bytes:
     return fp.read_bytes()
 
 
+_ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})")
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+_UNIX_TS_RE = re.compile(r"\btimestamp:(\d+)\b")
+
+
+def _signed_timestamp(tc: str | None) -> tuple[float, str] | None:
+    """Parse a trusted-comment timestamp: full ISO-8601 UTC, legacy YYYY-MM-DD, or minisign timestamp:<int>."""
+    s = tc or ""
+    m = _ISO_TS_RE.search(s)
+    if m:
+        raw = m.group(0)
+        try:
+            dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.timestamp(), raw
+        except ValueError:
+            return None
+    m = _DATE_RE.search(s)
+    if m:
+        raw = m.group(0)
+        try:
+            dt = datetime.strptime(raw, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            return dt.timestamp(), raw
+        except ValueError:
+            return None
+    m = _UNIX_TS_RE.search(s)
+    if m:
+        return float(int(m.group(1))), m.group(0)
+    return None
+
+
 def _signed_date(tc: str | None) -> str | None:
-    m = re.search(r"\d{4}-\d{2}-\d{2}", tc or "")
-    return m.group(0) if m else None
+    parsed = _signed_timestamp(tc)
+    return parsed[1] if parsed else None
 
 
 def load_keys(paths: list[Path]) -> list[PublicKey]:
@@ -193,6 +228,8 @@ class IndexClient:
                     raw = f.read_bytes()
                     sig = sig_f.read_text(encoding="utf-8")
                     tc = verify(raw, sig, s.keys)
+                    if _signed_timestamp(tc) is None:
+                        raise ValueError("cached index signature missing timestamp in trusted comment")
                     data = json.loads(raw)
                     if not isinstance(data, dict) or data.get("schema") != 1:
                         raise ValueError("invalid cached index payload or schema")
@@ -208,6 +245,7 @@ class IndexClient:
                         except (OSError, ValueError, TypeError):
                             pass
                     st.data, st.verified_at, st.trusted_comment = data, verified_at, tc
+                    st.raw_sha256 = hashlib.sha256(raw).hexdigest()
                 except (OSError, MinisignError, ValueError, TypeError, KeyError) as e:
                     log.warning("ignoring untrusted or corrupt cached index %s: %s", f, e)
 
@@ -231,17 +269,30 @@ class IndexClient:
                     raw = _read(url, "index.json")
                     sig = _read(url, "index.json.minisig").decode()
                     tc = verify(raw, sig, s.keys)
+                    new_ts = _signed_timestamp(tc)
+                    if new_ts is None:
+                        raise ValueError("index signature trusted comment missing timestamp: refused")
                     data = json.loads(raw)
                     if data.get("schema") != 1:
                         raise ValueError(f"unsupported index schema {data.get('schema')}")
-                    if _signed_date(tc) and _signed_date(st.trusted_comment) and \
-                            _signed_date(tc) < _signed_date(st.trusted_comment):
-                        raise ValueError(f"index signed {_signed_date(tc)} is older than the cached one "
-                                         f"({_signed_date(st.trusted_comment)}): refused (rollback)")
+                    raw_hash = hashlib.sha256(raw).hexdigest()
+                    old_ts = _signed_timestamp(st.trusted_comment) if st.trusted_comment else None
+                    if old_ts is not None:
+                        if new_ts[0] < old_ts[0]:
+                            raise ValueError(
+                                f"index signed {new_ts[1]} is older than the cached one "
+                                f"({old_ts[1]}): refused (rollback)"
+                            )
+                        if new_ts[0] == old_ts[0] and st.raw_sha256 is not None and raw_hash != st.raw_sha256:
+                            raise ValueError(
+                                f"index signed {new_ts[1]} has same timestamp as cached ({old_ts[1]}) "
+                                f"with different content: refused (rollback)"
+                            )
                 except (OSError, httpx.HTTPError, MinisignError, ValueError) as e:
                     errors.append(f"{url}: {type(e).__name__}: {e}")
                     continue
                 st.data, st.verified_at, st.error, st.trusted_comment = data, time.time(), None, tc
+                st.raw_sha256 = raw_hash
                 st.source = url
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
                 cache_root = self.cache_dir.resolve()

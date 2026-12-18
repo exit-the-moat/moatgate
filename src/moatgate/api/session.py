@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import ipaddress
 import logging
@@ -128,7 +129,7 @@ async def login(body: LoginBody, request: Request, response: Response):
     ip_bucket = f"login:ip_all:{client_ip}"
     store.check_auth_throttle(ip_user_bucket)
     store.check_auth_throttle(ip_bucket, multiplier=3)
-    role = store.check_password(body.password, username=body.username)
+    role = await asyncio.to_thread(store.check_password, body.password, username=body.username)
     if not role:
         store.record_auth_failure(ip_user_bucket, ip_bucket)
         request.app.state.db.event("auth.login_failed", {"username": body.username})
@@ -218,7 +219,7 @@ async def totp_disable(body: TotpDisableBody, request: Request, p: Principal = D
     bucket = f"totp:{p.name}"
     store.check_auth_throttle(bucket)
     try:
-        res = store.totp_disable(p.name, body.password, body.code)
+        res = await asyncio.to_thread(store.totp_disable, p.name, body.password, body.code)
         store.clear_auth_failures(bucket)
         return res
     except APIError:
@@ -286,12 +287,12 @@ async def change_password(body: PasswordBody, request: Request, p: Principal = D
     user_bucket = f"password:{uname_key}"
     ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
     store.check_auth_throttle(user_bucket, ip_user_bucket)
-    if not store.check_password(body.current_password, username=p.name):
+    if not await asyncio.to_thread(store.check_password, body.current_password, username=p.name):
         store.record_auth_failure(user_bucket, ip_user_bucket)
         request.app.state.db.event("auth.password_change_failed", {"username": p.name}, p.name)
         raise APIError(401, "authentication_error", "current password is incorrect")
     store.clear_auth_failures(user_bucket, ip_user_bucket)
-    store.set_password(body.password, username=p.name)
+    await asyncio.to_thread(store.set_password, body.password, username=p.name)
     request.app.state.db.event("auth.password_changed", {"username": p.name}, p.name)
     return {"ok": True}
 

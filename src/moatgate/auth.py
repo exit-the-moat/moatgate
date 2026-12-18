@@ -79,6 +79,16 @@ class Principal:
 
 
 # ---------------------------------------------------------------- passwords
+# Precomputed constant scrypt hash (16-byte salt, 32-byte digest) used for constant-time
+# rejection of unknown or disabled usernames so login timing cannot enumerate accounts.
+_DUMMY_PASSWORD_HASH = (
+    "scrypt$"
+    + base64.b64encode(b"moatgate-dummy-s").decode()
+    + "$"
+    + base64.b64encode(b"\x00" * 32).decode()
+)
+
+
 def hash_password(pw: str) -> str:
     salt = secrets.token_bytes(16)
     dk = hashlib.scrypt(pw.encode(), salt=salt, n=2**14, r=8, p=1, dklen=32)
@@ -211,12 +221,17 @@ class AuthStore:
         """Verify username/password and return the verified role name, or None on failure."""
         if username == "admin":
             r = self.db.one("SELECT password_hash FROM admin WHERE id=1")
-            if r and verify_password(pw, r["password_hash"]):
+            stored = r["password_hash"] if r else _DUMMY_PASSWORD_HASH
+            ok = verify_password(pw, stored)
+            if r and ok:
                 self.db.execute("UPDATE users SET last_seen=? WHERE username='admin'", (time.time(),))
                 return "admin"
             return None
         u = self.db.one("SELECT role, pw_hash, disabled FROM users WHERE username=?", (username,))
-        if not u or u["disabled"] or not verify_password(pw, u["pw_hash"]):
+        if not u or u["disabled"]:
+            verify_password(pw, _DUMMY_PASSWORD_HASH)
+            return None
+        if not verify_password(pw, u["pw_hash"]):
             return None
         self.db.execute("UPDATE users SET last_seen=? WHERE username=?", (time.time(), username))
         return u["role"]
