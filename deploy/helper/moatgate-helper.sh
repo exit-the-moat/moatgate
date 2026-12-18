@@ -37,33 +37,150 @@ CTL="$DATA/control"; REQ="$CTL/update-request"; RES="$CTL/update-result"
 PY=""; for c in python3 python; do if command -v "$c" >/dev/null && "$c" -c "pass" 2>/dev/null; then PY="$c"; break; fi; done
 [ -n "$PY" ] || { echo "python3 is required on the host" >&2; exit 2; }
 
+if [ "$(id -u)" = 0 ] && [ "$ENGINE" != fake ]; then
+  STAGE_DIR="/run/moatgate-helper"
+  STATE_DIR="/var/lib/moatgate-helper"
+  [ ! -L "$STAGE_DIR" ] || { echo "refusing symlink stage dir: $STAGE_DIR" >&2; exit 1; }
+  [ ! -L "$STATE_DIR" ] || { echo "refusing symlink state dir: $STATE_DIR" >&2; exit 1; }
+  mkdir -p -m 700 "$STAGE_DIR" "$STATE_DIR"
+  chmod 700 "$STAGE_DIR" "$STATE_DIR"
+else
+  STAGE_DIR="$(mktemp -d)"
+  STATE_DIR="$STAGE_DIR"
+  chmod 700 "$STAGE_DIR" 2>/dev/null || true
+  trap 'rm -rf "$STAGE_DIR"' EXIT
+fi
+
 json_get() { "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2]) or "")' "$1" "$2"; }
 
 write_json() {  # write_json <file> key=value ...  (values are strings; "log_tail" is read from $LOG_TAIL_FILE)
   local out="$1"; shift
-  "$PY" - "$out" "$@" <<'PYEOF'
-import json, os, sys, time
-out, pairs = sys.argv[1], sys.argv[2:]
+  "$PY" - "$CTL" "$STAGE_DIR" "$(basename "$out")" "$@" <<'PYEOF'
+import errno, json, os, secrets, sys, tempfile, time
+ctl_dir, stage_dir, filename, pairs = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+    raise SystemExit(f"invalid control filename: {filename}")
+if os.path.islink(ctl_dir):
+    raise SystemExit(f"refusing symlink control dir: {ctl_dir}")
+ctl_real = os.path.realpath(ctl_dir)
+target = os.path.join(ctl_real, filename)
+if os.path.islink(target):
+    raise SystemExit(f"refusing symlink target: {target}")
 d = dict(p.split("=", 1) for p in pairs)
 d["finished"] = time.time()
 lt = os.environ.get("LOG_TAIL_FILE")
-if lt and os.path.exists(lt):
-    d["log_tail"] = open(lt, errors="replace").read().splitlines()[-200:]
-tmp = out + ".tmp"
-with open(tmp, "w") as f:
-    json.dump(d, f, indent=2)
-os.replace(tmp, out)
+if lt and os.path.exists(lt) and not os.path.islink(lt):
+    with open(lt, errors="replace") as lf:
+        d["log_tail"] = lf.read().splitlines()[-200:]
+payload = (json.dumps(d, indent=2) + "\n").encode("utf-8")
+fd, staged = tempfile.mkstemp(prefix=filename + ".", dir=stage_dir)
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(payload)
+    try:
+        os.chmod(staged, 0o644)
+    except OSError:
+        pass
+    if os.path.islink(target):
+        raise SystemExit(f"refusing symlink target: {target}")
+    try:
+        os.replace(staged, target)
+        staged = None
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        ctl_tmp = os.path.join(ctl_real, f".{filename}.{secrets.token_hex(12)}.tmp")
+        cfd = os.open(ctl_tmp, flags, 0o644)
+        try:
+            with os.fdopen(cfd, "wb") as cf:
+                cf.write(payload)
+            try:
+                os.chmod(ctl_tmp, 0o644)
+            except OSError:
+                pass
+            if os.path.islink(target):
+                raise SystemExit(f"refusing symlink target: {target}")
+            os.replace(ctl_tmp, target)
+            ctl_tmp = None
+        finally:
+            if ctl_tmp and os.path.exists(ctl_tmp):
+                try:
+                    os.unlink(ctl_tmp)
+                except OSError:
+                    pass
+finally:
+    if staged and os.path.exists(staged):
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
 PYEOF
 }
 
-heartbeat() { "$PY" -c 'import json,sys,time,os; p=sys.argv[1]; json.dump({"engine":sys.argv[2],"version":sys.argv[3],"heartbeat":time.time()},open(p+".tmp","w")); os.replace(p+".tmp",p)' "$CTL/helper.json" "$ENGINE" "$HELPER_VERSION"; }
+heartbeat() {
+  "$PY" - "$CTL" "$STAGE_DIR" "$ENGINE" "$HELPER_VERSION" <<'PYEOF'
+import errno, json, os, secrets, sys, tempfile, time
+ctl_dir, stage_dir, engine, ver = sys.argv[1:5]
+if os.path.islink(ctl_dir):
+    raise SystemExit(f"refusing symlink control dir: {ctl_dir}")
+ctl_real = os.path.realpath(ctl_dir)
+target = os.path.join(ctl_real, "helper.json")
+if os.path.islink(target):
+    raise SystemExit(f"refusing symlink target: {target}")
+payload = json.dumps({"engine": engine, "version": ver, "heartbeat": time.time()}).encode("utf-8")
+fd, staged = tempfile.mkstemp(prefix="helper.json.", dir=stage_dir)
+try:
+    with os.fdopen(fd, "wb") as f:
+        f.write(payload)
+    try:
+        os.chmod(staged, 0o644)
+    except OSError:
+        pass
+    if os.path.islink(target):
+        raise SystemExit(f"refusing symlink target: {target}")
+    try:
+        os.replace(staged, target)
+        staged = None
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+        ctl_tmp = os.path.join(ctl_real, f".helper.json.{secrets.token_hex(12)}.tmp")
+        cfd = os.open(ctl_tmp, flags, 0o644)
+        try:
+            with os.fdopen(cfd, "wb") as cf:
+                cf.write(payload)
+            try:
+                os.chmod(ctl_tmp, 0o644)
+            except OSError:
+                pass
+            if os.path.islink(target):
+                raise SystemExit(f"refusing symlink target: {target}")
+            os.replace(ctl_tmp, target)
+            ctl_tmp = None
+        finally:
+            if ctl_tmp and os.path.exists(ctl_tmp):
+                try:
+                    os.unlink(ctl_tmp)
+                except OSError:
+                    pass
+finally:
+    if staged and os.path.exists(staged):
+        try:
+            os.unlink(staged)
+        except OSError:
+            pass
+PYEOF
+}
 
 verify_digest() {  # verify_digest <version> <digest>: digest must be listed for that version in the signed index
   # INDEX_URL: comma-separated mirrors, tried in order (default: index.moatgate.app, then GitHub raw). The domain is only
   # a pointer: the first index whose minisign signature verifies with $PUBKEY is used.
-  local version="$1" digest="$2" tmp url ok=0; tmp="$(mktemp -d)"
+  local version="$1" digest="$2" tmp url ok=0
   if [ "$ENGINE" = fake ] && [ -z "$INDEX_URL" ]; then return 0; fi
-  command -v minisign >/dev/null || { echo "minisign not installed on the host"; return 1; }
+  tmp="$(mktemp -d "$STAGE_DIR/idx.XXXXXX")"
+  command -v minisign >/dev/null || { rm -rf "$tmp"; echo "minisign not installed on the host"; return 1; }
   local urls="${INDEX_URL:-https://index.moatgate.app,https://raw.githubusercontent.com/exit-the-moat/moatgate-index/main}"
   for url in ${urls//,/ }; do
     url="${url%/}"
@@ -71,13 +188,19 @@ verify_digest() {  # verify_digest <version> <digest>: digest must be listed for
       && minisign -Vq -p "$PUBKEY" -m "$tmp/index.json" -x "$tmp/index.json.minisig" && { ok=1; break; }
     echo "index mirror $url not usable (download or signature failed); trying the next" >&2
   done
-  [ "$ok" = 1 ] || { echo "no index mirror delivered a verified index"; return 1; }
-  "$PY" - "$tmp/index.json" "$version" "$digest" <<'PYEOF' || { echo "version/digest not in the signed release list"; return 1; }
+  [ "$ok" = 1 ] || { rm -rf "$tmp"; echo "no index mirror delivered a verified index"; return 1; }
+  if ! "$PY" - "$tmp/index.json" "$version" "$digest" <<'PYEOF'
 import json, sys
 idx, v, d = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
 ok = any(r.get("version") == v and r.get("image_digest") == d and not r.get("yanked") for r in idx.get("releases", []))
 sys.exit(0 if ok else 1)
 PYEOF
+  then
+    rm -rf "$tmp"
+    echo "version/digest not in the signed release list"
+    return 1
+  fi
+  rm -rf "$tmp"
 }
 
 health_ok() {  # health_ok <expected version>
@@ -96,14 +219,14 @@ current_image() {
   case "$ENGINE" in
     docker) grep -E '^MOATGATE_IMAGE=' "$COMPOSE_DIR/.env" | cut -d= -f2-;;
     podman) grep -E '^Image=' "$QUADLET" | cut -d= -f2-;;
-    fake) cat "$CTL/fake-image" 2>/dev/null || echo "ghcr.io/exit-the-moat/moatgate@sha256:fake-current";;
+    fake) cat "$STATE_DIR/fake-image" 2>/dev/null || echo "ghcr.io/exit-the-moat/moatgate@sha256:fake-current";;
   esac
 }
 set_image() {
   case "$ENGINE" in
     docker) sed -i "s|^MOATGATE_IMAGE=.*|MOATGATE_IMAGE=$1|" "$COMPOSE_DIR/.env";;
     podman) sed -i "s|^Image=.*|Image=$1|" "$QUADLET";;
-    fake) echo "$1" > "$CTL/fake-image";;
+    fake) printf '%s\n' "$1" > "$STATE_DIR/fake-image";;
   esac
 }
 pull() {
@@ -136,39 +259,59 @@ logs_tail() {
 }
 
 handle() {
-  local id action version digest backup prev img backups_root backup_real db_backup_real
-  id="$(json_get "$REQ" id)"; action="$(json_get "$REQ" action)"; version="$(json_get "$REQ" version)"
-  digest="$(json_get "$REQ" digest)"; backup="$(json_get "$REQ" backup)"
-  mv "$REQ" "$REQ.processing"
+  local id action version digest backup prev img backups_root backup_real db_backup_real req_staged
+  if [ -L "$CTL" ] || [ -L "$REQ" ]; then
+    echo "refusing symlink update-request or control dir" >&2
+    return 1
+  fi
+  req_staged="$STAGE_DIR/update-request.processing"
+  "$PY" - "$REQ" "$req_staged" <<'PYEOF'
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+if os.path.islink(src):
+    raise SystemExit(f"refusing symlink request: {src}")
+flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+fd = os.open(src, flags)
+with os.fdopen(fd, "rb") as rf:
+    data = rf.read(1 << 20)
+with open(dst, "wb") as wf:
+    wf.write(data)
+PYEOF
+  rm -f "$REQ"
+  id="$(json_get "$req_staged" id)"; action="$(json_get "$req_staged" action)"; version="$(json_get "$req_staged" version)"
+  digest="$(json_get "$req_staged" digest)"; backup="$(json_get "$req_staged" backup)"
   if ! msg="$(verify_digest "$version" "$digest" 2>&1)"; then
-    write_json "$RES" id="$id" status=refused version="$version" detail="$msg"; return; fi
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="$msg"; return; fi
   if [ -z "$backup" ] || [ -L "$backup" ] || [ -L "$backup/moatgate.sqlite" ]; then
-    write_json "$RES" id="$id" status=refused version="$version" detail="backup invalid or symlink: $backup"; return; fi
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup invalid or symlink: $backup"; return; fi
   backups_root="$(realpath -m "$DATA/backups")"
   if ! backup_real="$(realpath -e "$backup" 2>/dev/null)"; then
-    write_json "$RES" id="$id" status=refused version="$version" detail="backup missing: $backup"; return; fi
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup missing: $backup"; return; fi
   case "$backup_real" in
     "$backups_root"/*) ;;
-    *) write_json "$RES" id="$id" status=refused version="$version" detail="backup path outside $backups_root: $backup"; return;;
+    *) rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup path outside $backups_root: $backup"; return;;
   esac
   if ! db_backup_real="$(realpath -e "$backup_real/moatgate.sqlite" 2>/dev/null)" || [ ! -f "$db_backup_real" ] || [ -L "$backup_real/moatgate.sqlite" ]; then
-    write_json "$RES" id="$id" status=refused version="$version" detail="backup db missing or invalid: $backup"; return; fi
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup db missing or invalid: $backup"; return; fi
   case "$db_backup_real" in
     "$backups_root"/*) ;;
-    *) write_json "$RES" id="$id" status=refused version="$version" detail="backup db path outside $backups_root"; return;;
+    *) rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup db path outside $backups_root"; return;;
   esac
-  prev="$(current_image)"; echo "$prev" > "$CTL/previous-image"
+  prev="$(current_image)"
+  if [ ! -L "$STATE_DIR/previous-image" ]; then
+    printf '%s\n' "$prev" > "$STATE_DIR/previous-image"
+  fi
   img="ghcr.io/exit-the-moat/moatgate@$digest"
   [ "$ENGINE" = fake ] && img="fake/moatgate@$digest"
   if ! pull "$img" >/dev/null 2>&1; then
-    write_json "$RES" id="$id" status=failed version="$version" detail="pull failed; nothing changed"; return; fi
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=failed version="$version" detail="pull failed; nothing changed"; return; fi
   set_image "$img"
   # The result is written before the restart: the new container reads it at start.
   write_json "$RES" id="$id" status=switching version="$version" detail="restarting on $img"
   if restart && { [ "$ENGINE" = fake ] || health_ok "$version"; }; then
     write_json "$RES" id="$id" status=updated version="$version" detail="now on $img (previous: $prev)"
   else
-    LOG_TAIL_FILE="$(mktemp)"; export LOG_TAIL_FILE; logs_tail "$LOG_TAIL_FILE"
+    LOG_TAIL_FILE="$(mktemp "$STAGE_DIR/logs.XXXXXX")"; export LOG_TAIL_FILE; logs_tail "$LOG_TAIL_FILE"
     stop_container || true
     set_image "$prev"
     if [ ! -L "$DATA/db" ] && [ ! -L "$DATA/db/moatgate.sqlite" ]; then
@@ -182,19 +325,20 @@ handle() {
     rm -f "$DATA/db/moatgate.sqlite-wal" "$DATA/db/moatgate.sqlite-shm"
     restart || true
     write_json "$RES" id="$id" status=rolled_back version="$version" detail="$version did not become healthy; restored $prev and the DB backup"
+    rm -f "$LOG_TAIL_FILE"
     unset LOG_TAIL_FILE
   fi
-  rm -f "$REQ.processing"
+  rm -f "$req_staged"
 }
 
 mkdir -p "$CTL"
 heartbeat
 if [ "$ONCE" = 1 ]; then
-  [ -f "$REQ" ] && handle
+  [ -f "$REQ" ] && [ ! -L "$REQ" ] && handle
   heartbeat
   exit 0
 fi
 while true; do  # without systemd: poll
-  [ -f "$REQ" ] && handle && heartbeat
+  [ -f "$REQ" ] && [ ! -L "$REQ" ] && handle && heartbeat
   sleep 2
 done

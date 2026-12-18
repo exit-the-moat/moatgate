@@ -236,14 +236,65 @@ def _chunk(meta: dict, model: str, delta: dict, fin: str | None) -> str:
 
 async def completions(request: Request, p: Principal = Depends(get_principal)):
     body = await json_body(request)
+    model = require(body, "model", str)
     g = gw(request)
-    t = await g.resolve(require(body, "model", str), p, "chat", "POST /v1/completions")
+    prompt = body.get("prompt", "")
+    prompt_text = prompt if isinstance(prompt, str) else json.dumps(prompt)
+    est_tokens = max(1, len(prompt_text) // 4)
+    t = await g.resolve(model, p, "chat", "POST /v1/completions")
+    warnings: list[str] = []
+    apply_sampling(body, t, model_settings(g.core.db, t.name)["sampling_policy_openai"], warnings)
+    cap_tokens(body, t)
     body["model"] = t.name
-    async with g.slot(t.instance):
-        resp = await g.post_json(t.instance, "/v1/completions", body)
+    inst = t.instance
+    if not body.get("stream"):
+        async with g.slot(inst, est_tokens=est_tokens):
+            resp = await g.post_json(inst, "/v1/completions", body)
+        if resp.status_code >= 400:
+            raise g.runner_error(resp)
+        data = resp.json()
+        data["model"] = t.name
+        return JSONResponse(data, headers=warn_headers(warnings))
+
+    await g.acquire(inst, est_tokens=est_tokens)
+    try:
+        req = g.http.build_request("POST", inst.base_url + "/v1/completions", json=body)
+        resp = await g.http.send(req, stream=True)
+    except Exception:
+        g.release(inst, est_tokens=est_tokens)
+        raise
     if resp.status_code >= 400:
+        await resp.aread()
+        await resp.aclose()
+        g.release(inst, est_tokens=est_tokens)
         raise g.runner_error(resp)
-    return JSONResponse(resp.json())
+
+    async def gen():
+        try:
+            async for line in resp.aiter_lines():
+                if await request.is_disconnected():
+                    break
+                if not line.startswith("data: "):
+                    continue
+                payload = line[6:]
+                if payload.strip() == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                    if isinstance(chunk, dict):
+                        chunk["model"] = t.name
+                    yield "data: " + json.dumps(chunk) + "\n\n"
+                except ValueError:
+                    yield line + "\n\n"
+            yield "data: [DONE]\n\n"
+        except Exception as e:  # noqa: BLE001
+            yield "data: " + json.dumps({"error": {"message": f"runner stream failed: {type(e).__name__}",
+                                                   "type": "server_error"}}) + "\n\n"
+        finally:
+            await resp.aclose()
+            g.release(inst, est_tokens=est_tokens)
+
+    return StreamingResponse(gen(), media_type="text/event-stream", headers=warn_headers(warnings))
 
 
 # ---------------------------------------------------------------------------------------------------- audio

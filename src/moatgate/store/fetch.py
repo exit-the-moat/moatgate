@@ -54,6 +54,14 @@ def tree_hash_git(repo: Path, commit: str) -> str:
     return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
 
 
+def has_symlinks(root: Path) -> bool:
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        for name in (*dns, *fns):
+            if (Path(dp) / name).is_symlink():
+                return True
+    return False
+
+
 def tree_hash_dir(root: Path) -> str:
     lines = []
     for dp, dns, fns in os.walk(root, followlinks=False):
@@ -87,7 +95,7 @@ def fetch_git(repo_url: str, commit: str, dest: Path, expect_tree: str | None) -
         shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     _git("clone", "--quiet", "--no-checkout", "--", repo_url, str(dest))
-    _git("-c", "advice.detachedHead=false", "checkout", "--quiet", commit, cwd=dest)
+    _git("-c", "advice.detachedHead=false", "-c", "core.autocrlf=false", "checkout", "--quiet", commit, cwd=dest)
     head = _git("rev-parse", "HEAD", cwd=dest).strip()
     if head != commit:
         raise FetchError(f"checked out {head}, expected {commit}")

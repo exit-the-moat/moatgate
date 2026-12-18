@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fmtTime, StateInfo } from "../api";
+import { api, fmtTime, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 export default function Logs({ state }: { state: StateInfo }) {
@@ -7,6 +7,8 @@ export default function Logs({ state }: { state: StateInfo }) {
   const [lines, setLines] = useState<string[]>([]);
   const [evFilter, setEvFilter] = useState("");
   const pre = useRef<HTMLPreElement>(null);
+  const activeRef = useRef(false);
+  activeRef.current = state.instances.some((i) => i.key === key);
   const events = usePoll<{ data: { id: number; ts: number; kind: string; principal: string | null; detail: any }[] }>("/api/events?limit=200", 5000);
 
   useEffect(() => {
@@ -18,10 +20,53 @@ export default function Logs({ state }: { state: StateInfo }) {
   useEffect(() => {
     setLines([]);
     if (!key) return;
-    const es = new EventSource(`/api/instances/${encodeURIComponent(key)}/logs?follow=true`);
-    es.addEventListener("log", (e) => setLines((l) => [...l.slice(-1500), JSON.parse((e as MessageEvent).data).line]));
-    es.onerror = () => es.close();
-    return () => es.close();
+    let closed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let attempt = 0;
+
+    const connect = (isReconnect: boolean) => {
+      if (closed) return;
+      let pendingReset = isReconnect;
+      es = new EventSource(`/api/instances/${encodeURIComponent(key)}/logs?follow=true`);
+      es.addEventListener("log", (e) => {
+        if (closed) return;
+        attempt = 0;
+        const line = JSON.parse((e as MessageEvent).data).line;
+        if (pendingReset) {
+          pendingReset = false;
+          setLines([line]);
+        } else {
+          setLines((l) => [...l.slice(-1500), line]);
+        }
+      });
+      es.onerror = () => {
+        es?.close();
+        es = null;
+        if (closed) return;
+        api<{ lines: string[] }>(`/api/instances/${encodeURIComponent(key)}/logs?lines=200`)
+          .then((snap) => {
+            if (closed) return;
+            setLines(snap.lines.slice(-1500));
+            if (activeRef.current) {
+              const delay = Math.min(5000, Math.round(1500 * Math.pow(1.5, attempt++)));
+              reconnectTimer = window.setTimeout(() => connect(true), delay);
+            }
+          })
+          .catch(() => {
+            if (closed || !activeRef.current) return;
+            const delay = Math.min(5000, Math.round(1500 * Math.pow(1.5, attempt++)));
+            reconnectTimer = window.setTimeout(() => connect(true), delay);
+          });
+      };
+    };
+
+    connect(false);
+    return () => {
+      closed = true;
+      if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+      es?.close();
+    };
   }, [key]);
   useEffect(() => {
     if (pre.current) pre.current.scrollTop = pre.current.scrollHeight;

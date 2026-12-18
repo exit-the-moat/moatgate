@@ -64,6 +64,8 @@ class Settings:
     log_level: str = "INFO"
     static_dir: Path | None = None
     metrics_public: bool = False
+    trusted_proxies: str = "127.0.0.1"
+    cookie_secure: str = "auto"  # auto | true | false
 
     # ---- derived paths (plan section 2) ----
     @property
@@ -158,6 +160,8 @@ def load_settings(**overrides) -> Settings:
         log_level=env.get("MOATGATE_LOG_LEVEL", "INFO"),
         static_dir=Path(env["MOATGATE_STATIC"]) if env.get("MOATGATE_STATIC") else None,
         metrics_public=_bool("MOATGATE_METRICS_PUBLIC", False),
+        trusted_proxies=env.get("MOATGATE_TRUSTED_PROXIES", "127.0.0.1").strip() or "127.0.0.1",
+        cookie_secure=env.get("MOATGATE_COOKIE_SECURE", "auto").strip().lower() or "auto",
     )
     for k in DEFAULT_LINKS:  # MOATGATE_LINK_HOME, MOATGATE_LINK_DOCS, ...
         if env.get(f"MOATGATE_LINK_{k.upper()}"):

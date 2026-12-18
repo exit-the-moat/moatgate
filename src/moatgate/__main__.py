@@ -27,8 +27,16 @@ def main() -> None:
         s.host = a.host
     if a.port:
         s.port = a.port
-    uvicorn.run(create_app(s), host=s.host, port=s.port, workers=1, log_level=s.log_level.lower(),
-                timeout_graceful_shutdown=int(s.stop_timeout_s) + 30)
+    uvicorn.run(
+        create_app(s),
+        host=s.host,
+        port=s.port,
+        workers=1,
+        log_level=s.log_level.lower(),
+        proxy_headers=True,
+        forwarded_allow_ips=s.trusted_proxies or "127.0.0.1",
+        timeout_graceful_shutdown=int(s.stop_timeout_s) + 30,
+    )
 
 
 if __name__ == "__main__":

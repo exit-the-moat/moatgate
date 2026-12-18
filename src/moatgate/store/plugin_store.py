@@ -24,9 +24,9 @@ from ..control.supervisor import Instance, Supervisor
 from ..db import DB
 from ..env_util import clean_subprocess_env
 from ..errors import APIError
-from ..plugins.manifest import ManifestError, load_manifest
+from ..plugins.manifest import ID_RE, ManifestError, load_manifest
 from ..plugins.registry import Registry
-from .fetch import FetchError, diff_trees, fetch_fake, fetch_git, manifest_sha256
+from .fetch import FetchError, diff_trees, fetch_fake, fetch_git, has_symlinks, manifest_sha256, tree_hash_dir
 from .fit import _ver, fit_release, latest, matrix
 from .index import IndexClient, IndexSource, load_keys, validate_index_name, validate_index_url
 
@@ -34,6 +34,26 @@ log = logging.getLogger("moatgate.store")
 TRUST_NOTE = ("Plugins contain code that runs on this machine with access to the cards. A review checks the manifest, "
               "licences, build steps and the commit pin; it does not audit all of the code. Installing a plugin "
               "means trusting its authors.")
+
+
+def _validate_pid(pid: str) -> str:
+    if not isinstance(pid, str) or not ID_RE.match(pid):
+        raise APIError(400, "invalid_request_error", f"invalid plugin id: {pid!r}")
+    return pid
+
+
+def _validate_ver(ver: str) -> str:
+    if not isinstance(ver, str) or not ver or "/" in ver or "\\" in ver or ".." in ver or ver.startswith("."):
+        raise APIError(400, "invalid_request_error", f"invalid plugin version: {ver!r}")
+    return ver
+
+
+def _safe_child(base: Path, *parts: str) -> Path:
+    root = base.resolve()
+    target = base.joinpath(*parts).resolve()
+    if target == root or not target.is_relative_to(root):
+        raise APIError(400, "invalid_request_error", "invalid plugin path")
+    return target
 
 
 class PluginStore:
@@ -55,6 +75,7 @@ class PluginStore:
         self.index = IndexClient(settings.index_dir, sources)
         self.staging = settings.plugins_dir / ".staging"
         self.selftests: dict[str, dict] = {}
+        self._reviewed: dict[str, dict] = {}
 
     # ------------------------------------------------------------------ browse
     def refresh(self) -> dict:
@@ -73,6 +94,7 @@ class PluginStore:
             return None
 
     def installed_versions(self, pid: str) -> list[str]:
+        _validate_pid(pid)
         return [r["version"] for r in self.db.all("SELECT version FROM plugin_installs WHERE id=? ORDER BY installed",
                                                   (pid,))]
 
@@ -127,8 +149,10 @@ class PluginStore:
         return e, rel
 
     async def review(self, pid: str, version: str | None) -> dict:
+        _validate_pid(pid)
         e, rel = self._release(pid, version)
-        dest = self.staging / f"{pid}-{rel['version']}"
+        ver = _validate_ver(rel["version"])
+        dest = _safe_child(self.staging, f"{pid}-{ver}")
         try:
             if self.s.fake:
                 f = await asyncio.to_thread(fetch_fake, pid, self.s.fake_plugin_sources, rel.get("commit"), dest,
@@ -143,11 +167,18 @@ class PluginStore:
             m = load_manifest(mf)
         except ManifestError as ex:
             raise APIError(400, "invalid_request_error", f"manifest invalid: {ex}")
-        if m.id != pid or m.version != rel["version"]:
+        if m.id != pid or m.version != ver:
             raise APIError(400, "invalid_request_error", f"manifest says {m.id} {m.version}, index says {pid} "
-                                                         f"{rel['version']}")
-        if rel.get("manifest_sha256") and f.verified and manifest_sha256(mf) != rel["manifest_sha256"]:
+                                                         f"{ver}")
+        mf_sha = manifest_sha256(mf)
+        if rel.get("manifest_sha256") and f.verified and mf_sha != rel["manifest_sha256"]:
             raise APIError(400, "invalid_request_error", "manifest sha256 does not match the index")
+        self._reviewed[f"{pid}-{ver}"] = {
+            "verified": bool(f.verified),
+            "tree_sha256": tree_hash_dir(dest),
+            "manifest_sha256": mf_sha,
+            "commit": f.commit,
+        }
         installed = self.reg.get(pid)
         old = installed.path if installed and installed.source == "installed" else None
         build_sh = dest / "build" / "build.sh"
@@ -170,30 +201,53 @@ class PluginStore:
 
     # ------------------------------------------------------------------ install / update
     async def install(self, pid: str, version: str | None, approved: bool, principal: str) -> dict:
+        _validate_pid(pid)
         if not approved:
             raise APIError(400, "invalid_request_error", "review the plugin and approve it first (approve: true)")
         e, rel = self._release(pid, version)
-        ver = rel["version"]
-        dest = self.staging / f"{pid}-{ver}"
-        if not (dest / "moatgate.yaml").is_file():
+        ver = _validate_ver(rel["version"])
+        dest = _safe_child(self.staging, f"{pid}-{ver}")
+        rev_key = f"{pid}-{ver}"
+        if not (dest / "moatgate.yaml").is_file() or rev_key not in self._reviewed:
             await self.review(pid, ver)
-        m = load_manifest(dest / "moatgate.yaml")
+        if has_symlinks(dest):
+            raise APIError(400, "invalid_request_error", "staged plugin contains forbidden symlinks")
+        mf = dest / "moatgate.yaml"
+        try:
+            m = load_manifest(mf)
+        except ManifestError as ex:
+            raise APIError(400, "invalid_request_error", f"manifest invalid: {ex}")
+        if m.id != pid or m.version != ver:
+            raise APIError(400, "invalid_request_error", f"manifest says {m.id} {m.version}, index says {pid} {ver}")
+        actual_tree = tree_hash_dir(dest)
+        actual_mf = manifest_sha256(mf)
+        rev = self._reviewed.get(rev_key) or {}
+        if actual_tree != rev.get("tree_sha256") or actual_mf != rev.get("manifest_sha256"):
+            raise APIError(400, "invalid_request_error",
+                           "staged plugin files changed after review; re-review before installing")
+        if not self.s.fake or rev.get("verified"):
+            if rel.get("tree_sha256") and actual_tree != rel["tree_sha256"]:
+                raise APIError(400, "invalid_request_error",
+                               "staged plugin tree hash does not match the signed index")
+            if rel.get("manifest_sha256") and actual_mf != rel["manifest_sha256"]:
+                raise APIError(400, "invalid_request_error",
+                               "staged plugin manifest sha256 does not match the signed index")
         if self.core.controller.busy:
             raise APIError(409, "invalid_request_error", "a plan switch is running; install after it")
         if self.in_plan(pid):
             raise APIError(409, "invalid_request_error", f"{pid} is in the active plan; apply a plan without it first")
-        final = self.s.plugins_dir / pid / ver
+        final = _safe_child(self.s.plugins_dir, pid, ver)
         if final.exists():
             shutil.rmtree(final)
         final.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(dest), str(final))
+        self._reviewed.pop(rev_key, None)
         build_res = None
         if m.build.kind in ("runtime", "compile"):
             build_res = await self.core.builder.build(pid, ver, m, final, principal)
             if not build_res["ok"]:
                 raise APIError(500, "api_error",
                                f"plugin build failed: {build_res.get('error')} (log: {build_res.get('log_path')})")
-        from .fetch import tree_hash_dir
         self.db.execute("INSERT OR REPLACE INTO plugin_installs(id,version,source,trust,commit_sha,tree_sha256,"
                         "installed,approved_by) VALUES(?,?,?,?,?,?,?,?)",
                         (pid, ver, e.get("repo", ""), e.get("trust", "community"), rel.get("commit"),
@@ -232,9 +286,11 @@ class PluginStore:
         return out
 
     def activate(self, pid: str, ver: str) -> None:
+        _validate_pid(pid)
+        _validate_ver(ver)
         self.db.execute("INSERT INTO plugin_active(id,version) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
                         "version=excluded.version", (pid, ver))
-        (self.s.plugins_dir / pid / "active").write_text(ver, encoding="utf-8")
+        _safe_child(self.s.plugins_dir, pid, "active").write_text(ver, encoding="utf-8")
         self.reg.scan()
 
     async def selftest(self, pid: str, ver: str, m, path: Path) -> dict:
@@ -260,6 +316,7 @@ class PluginStore:
 
     async def run_smoke(self, pid: str, principal: str = "admin") -> dict:
         """Run on-demand smoke checks: fake runner check + plugin tests/fake (and tests/smoke on real cards)."""
+        _validate_pid(pid)
         p = self.reg.get(pid)
         if not p:
             raise APIError(404, "not_found_error", f"plugin '{pid}' is not installed")
@@ -322,6 +379,8 @@ class PluginStore:
         return any(a.plugin == pid for a in cur) or any(i.plugin.id == pid for i in ctl.actual.values())
 
     def rollback(self, pid: str, ver: str, principal: str) -> dict:
+        _validate_pid(pid)
+        _validate_ver(ver)
         if ver not in self.installed_versions(pid):
             raise APIError(404, "not_found_error", f"{pid} {ver} is not installed")
         if self.in_plan(pid):
@@ -331,6 +390,7 @@ class PluginStore:
         return {"id": pid, "active": ver}
 
     def remove(self, pid: str, delete_caches: bool, delete_weights: bool, principal: str) -> dict:
+        _validate_pid(pid)
         if self.in_plan(pid):
             raise APIError(409, "invalid_request_error", f"{pid} is in the active plan; apply a plan without it first")
         p = self.reg.get(pid)
@@ -338,14 +398,15 @@ class PluginStore:
             raise APIError(400, "invalid_request_error", f"{pid} is a local dev folder; remove the folder instead")
         removed = {"code": False, "caches": False, "weights": []}
         models = p.manifest.models if p else []
-        d = self.s.plugins_dir / pid
+        d = _safe_child(self.s.plugins_dir, pid)
         if d.exists():
             shutil.rmtree(d)
             removed["code"] = True
         self.db.execute("DELETE FROM plugin_installs WHERE id=?", (pid,))
         self.db.execute("DELETE FROM plugin_active WHERE id=?", (pid,))
-        if delete_caches and (self.s.cache_dir / pid).exists():
-            shutil.rmtree(self.s.cache_dir / pid)
+        cache_d = _safe_child(self.s.cache_dir, pid)
+        if delete_caches and cache_d.exists():
+            shutil.rmtree(cache_d)
             removed["caches"] = True
         self.reg.scan()
         if delete_weights:

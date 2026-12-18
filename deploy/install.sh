@@ -55,7 +55,12 @@ if [ ${#devs[@]} -gt 0 ]; then
     say "NOTE: device nodes are root-only (gid 0, mode $MODE); add a udev rule (MODE=0666 or a group) or run runners as root"
   fi
 fi
-[ "$DRY" = 1 ] || mkdir -p "$DATA"
+if [ "$DRY" != 1 ]; then
+  mkdir -p "$DATA/control"
+  chmod 1775 "$DATA/control"
+  mkdir -p -m 700 /var/lib/moatgate-helper /run/moatgate-helper
+  chmod 700 /var/lib/moatgate-helper /run/moatgate-helper
+fi
 
 # ---- the unit
 if [ "$ENGINE" = podman ]; then

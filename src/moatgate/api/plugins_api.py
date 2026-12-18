@@ -11,10 +11,17 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, Request, UploadFile
 from pydantic import BaseModel
 
-from ..auth import Principal, require_admin
+from ..auth import Principal, get_principal, require_admin
 from ..errors import APIError
+from ..plugins.manifest import ID_RE
 
 router = APIRouter(prefix="/api")
+
+
+def _check_pid(pid: str) -> str:
+    if not isinstance(pid, str) or not ID_RE.match(pid):
+        raise APIError(400, "invalid_request_error", f"invalid plugin id: {pid!r}")
+    return pid
 
 
 def core(request: Request):
@@ -25,6 +32,7 @@ def core(request: Request):
 async def store(request: Request, modality: str | None = None, q: str | None = None, fits_only: bool = False,
                 p: Principal = Depends(require_admin)):
     c = core(request)
+    await c.inventory_async()
     return {"index": c.store.index_status(), "data": c.store.browse(modality, q, fits_only),
             "trust_note": __import__("moatgate.store.plugin_store", fromlist=["TRUST_NOTE"]).TRUST_NOTE}
 
@@ -37,11 +45,14 @@ async def store_refresh(request: Request, p: Principal = Depends(require_admin))
 
 @router.get("/store/matrix")
 async def store_matrix(request: Request, p: Principal = Depends(require_admin)):
-    return {"data": core(request).store.what_runs()}
+    c = core(request)
+    await c.inventory_async()
+    return {"data": c.store.what_runs()}
 
 
 @router.get("/store/{pid}/review")
 async def review(pid: str, request: Request, version: str | None = None, p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     return await core(request).store.review(pid, version)
 
 
@@ -52,6 +63,7 @@ class InstallBody(BaseModel):
 
 @router.post("/store/{pid}/install")
 async def install(pid: str, body: InstallBody, request: Request, p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     return await core(request).store.install(pid, body.version, body.approve, p.name)
 
 
@@ -72,6 +84,7 @@ async def add_index(body: IndexBody, request: Request, p: Principal = Depends(re
 
 @router.get("/plugins/{pid}/versions")
 async def versions(pid: str, request: Request, p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     c = core(request)
     pl = c.registry.get(pid)
     return {"id": pid, "installed": c.store.installed_versions(pid),
@@ -84,17 +97,20 @@ class RollbackBody(BaseModel):
 
 @router.post("/plugins/{pid}/rollback")
 async def rollback(pid: str, body: RollbackBody, request: Request, p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     return core(request).store.rollback(pid, body.version, p.name)
 
 
 @router.delete("/plugins/{pid}")
 async def remove(pid: str, request: Request, caches: bool = False, weights: bool = False,
                  p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     return core(request).store.remove(pid, caches, weights, p.name)
 
 
 @router.post("/plugins/{pid}/smoke")
 async def smoke_test(pid: str, request: Request, p: Principal = Depends(require_admin)):
+    _check_pid(pid)
     return await core(request).store.run_smoke(pid, p.name)
 
 
@@ -154,7 +170,7 @@ def _voice_dir(request: Request, p: Principal):
 
 
 @router.get("/voices")
-async def voices(request: Request, p: Principal = Depends(require_admin)):
+async def voices(request: Request, p: Principal = Depends(get_principal)):
     d = _voice_dir(request, p)
     out = []
     if d.is_dir():

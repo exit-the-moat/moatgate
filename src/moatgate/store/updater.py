@@ -31,6 +31,7 @@ from ..errors import APIError
 from .fit import _ver
 
 log = logging.getLogger("moatgate.updater")
+HELPER_HEARTBEAT_MAX_AGE_S = 60.0
 
 
 def atomic_write(path: Path, data: dict) -> None:
@@ -61,11 +62,26 @@ class Updater:
             if t:
                 t.cancel()
 
+    def _helper_max_age_s(self) -> float:
+        try:
+            return max(5.0, float(os.environ.get("MOATGATE_HELPER_MAX_AGE_S", str(HELPER_HEARTBEAT_MAX_AGE_S))))
+        except ValueError:
+            return HELPER_HEARTBEAT_MAX_AGE_S
+
     def helper(self) -> dict | None:
         try:
-            return json.loads(self.helper_file.read_text(encoding="utf-8"))
+            data = json.loads(self.helper_file.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return None
+        if not isinstance(data, dict):
+            return None
+        hb = data.get("heartbeat")
+        if isinstance(hb, bool) or not isinstance(hb, (int, float)):
+            return None
+        age = time.time() - float(hb)
+        if age > self._helper_max_age_s():
+            return None
+        return data
 
     def last_result(self) -> dict | None:
         try:
@@ -152,6 +168,8 @@ class Updater:
         return self.state
 
     async def _run(self, rid: str, rel: dict, action: str, reapply: bool, when: str) -> None:
+        stopped_workloads = False
+        should_reapply = False
         try:
             if when == "idle":
                 self.state["phase"] = "waiting_for_idle"
@@ -159,6 +177,7 @@ class Updater:
                     await asyncio.sleep(1)
             self.state["phase"] = "draining"
             stopped = await self.core.controller.stop_all(f"update to {rel['version']}")
+            stopped_workloads = True
             self.state["stopped"] = stopped
             self.state["phase"] = "backup"
             b = self.backup(f"before {action} to {rel['version']}")
@@ -173,29 +192,49 @@ class Updater:
             for _ in range(3600):
                 r = self.last_result()
                 if r and r.get("id") == rid and r.get("status") != "switching":
-                    self.state.update(phase="done" if r["status"] in ("updated", "rolled_back") else "failed",
+                    status = r.get("status")
+                    self.state.update(phase="done" if status in ("updated", "rolled_back") else "failed",
                                       result=r)
                     self.core.db.event("update.result", r)
-                    if reapply and self.core.controller.last_plan and r["status"] in ("updated", "rolled_back"):
-                        try:
-                            await self.core.controller.apply(self.core.controller.last_plan, "updater")
-                        except Exception as e:  # noqa: BLE001
-                            self.state["reapply_error"] = str(e)
+                    if status == "updated":
+                        should_reapply = bool(reapply and self.s.fake)
+                    elif status == "rolled_back":
+                        should_reapply = bool(reapply)
+                    else:
+                        should_reapply = True
                     return
                 await asyncio.sleep(0.2 if self.s.fake else 1.0)
             self.state.update(phase="failed", result={"status": "failed", "detail": "no answer from the helper"})
+            cur_r = self.last_result()
+            should_reapply = not (cur_r and cur_r.get("id") == rid and cur_r.get("status") == "updated")
+        except asyncio.CancelledError:
+            should_reapply = False
+            raise
         except Exception as e:  # noqa: BLE001
             log.exception("update failed")
             self.state.update(phase="failed", error=str(e))
+            cur_r = self.last_result()
+            should_reapply = not (cur_r and cur_r.get("id") == rid and cur_r.get("status") == "updated")
+        finally:
+            if stopped_workloads and should_reapply and self.core.controller.last_plan:
+                try:
+                    await self.core.controller.apply(self.core.controller.last_plan, "updater")
+                except Exception as e:  # noqa: BLE001
+                    self.state["reapply_error"] = str(e)
 
 
 async def fake_helper_loop(ctl_dir: Path, updater: Updater) -> None:
     """In-process fake host helper: answers requests like the real one, without an engine. A version containing
     'bad' simulates a failed health check -> rolled_back."""
     req, res = ctl_dir / "update-request", ctl_dir / "update-result"
-    atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": time.time()})
+    last_hb = time.time()
+    atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": last_hb})
     while True:
         await asyncio.sleep(0.2)
+        now = time.time()
+        if now - last_hb >= 10.0:
+            last_hb = now
+            atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": last_hb})
         if not req.is_file():
             continue
         try:

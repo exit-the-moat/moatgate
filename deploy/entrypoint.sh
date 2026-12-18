@@ -16,8 +16,9 @@ if [ "$(id -u)" = "0" ]; then
   chown -R moatgate:moatgate "$DATA/db" "$DATA/secrets" "$DATA/logs" "$DATA/index" "$DATA/backups" "$DATA/outputs" \
     "$DATA/voices" "$DATA/plugins" "$DATA/cache" "$DATA/runtimes" "$DATA/licences" 2>/dev/null || true
   chown moatgate:moatgate "$DATA/models" "$DATA/models/hf" 2>/dev/null || true
-  # control/ is shared with the host helper (root on the host): group-writable for moatgate.
-  chown root:moatgate "$DATA/control" && chmod 2775 "$DATA/control"
+  # control/ is shared with the host helper (root on the host): sticky bit + group-writable for moatgate
+  # so moatgate cannot unlink/replace root-owned helper.json or update-result.
+  chown root:moatgate "$DATA/control" && chmod 1775 "$DATA/control"
   groups=""
   for dev in /dev/tenstorrent/*; do
     [ -e "$dev" ] || continue

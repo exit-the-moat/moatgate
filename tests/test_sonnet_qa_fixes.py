@@ -1,0 +1,749 @@
+"""Regression tests for all 16 Tier-2 Sonnet QA findings (S-01 through S-16)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from moatgate.app import create_app
+from moatgate.config import load_settings
+from moatgate.control.inventory import apply_override, fake_inventory
+from moatgate.errors import APIError
+from moatgate.minisign import generate_test_keypair, load_public_key, sign
+from moatgate.store.fetch import manifest_sha256, tree_hash_git
+from moatgate.store.index import IndexClient, IndexSource
+
+from conftest import FIXTURES
+from helpers import CHAT1, apply, download_all
+
+ROOT = Path(__file__).resolve().parents[1]
+ADMIN_PW = "test-admin-password"
+
+
+def _make_settings(tmp_path: Path, **extra):
+    base = dict(
+        data_dir=tmp_path / "data",
+        fake=True,
+        fake_cards=2,
+        fake_links="auto",
+        fake_speed=0.01,
+        dev_plugin_dirs=[FIXTURES / "plugins"],
+        fake_plugin_sources=[FIXTURES / "store-plugins"],
+        index_url=str(FIXTURES / "index"),
+        index_pubkeys=[FIXTURES / "index" / "test-index.pub"],
+        admin_password=ADMIN_PW,
+    )
+    base.update(extra)
+    return load_settings(**base)
+
+
+def _login(client: TestClient, username: str = "admin", password: str = ADMIN_PW, headers: dict | None = None) -> dict:
+    r = client.post("/api/auth/login", json={"username": username, "password": password}, headers=headers or {})
+    assert r.status_code == 200, r.text
+    return {"x-moatgate-csrf": "1"}
+
+
+def _admin_headers(client: TestClient, name: str = "s-admin") -> dict[str, str]:
+    csrf = _login(client)
+    r = client.post("/api/keys", json={"name": name, "scopes": {"admin": True}}, headers=csrf)
+    assert r.status_code == 201, r.text
+    return {"Authorization": f"Bearer {r.json()['key']}"}
+
+
+def _find_bash() -> str | None:
+    import shutil
+    if os.name == "nt":
+        for cand in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files\Git\usr\bin\bash.exe"):
+            if Path(cand).is_file():
+                return cand
+        return None
+    return shutil.which("bash")
+
+
+# ---- S-01: Host helper symlink hardening & control dir sticky bit ----
+def test_s01_helper_symlink_hardening_and_modes(tmp_path):
+    helper_p = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
+    install_p = ROOT / "deploy" / "install.sh"
+    entry_p = ROOT / "deploy" / "entrypoint.sh"
+    for p in (helper_p, install_p, entry_p):
+        raw = p.read_bytes()
+        assert b"\r" not in raw, f"{p.name} must have pure LF line endings"
+
+    helper_txt = helper_p.read_text(encoding="utf-8")
+    assert "/run/moatgate-helper" in helper_txt
+    assert "/var/lib/moatgate-helper" in helper_txt
+    assert "O_NOFOLLOW" in helper_txt
+    assert "os.path.islink" in helper_txt
+    assert 'open(tmp, "w")' not in helper_txt
+    assert '> "$CTL/previous-image"' not in helper_txt
+    assert "1775" in install_p.read_text(encoding="utf-8")
+    assert "1775" in entry_p.read_text(encoding="utf-8")
+
+    bash = _find_bash()
+    if bash:
+        for p in (helper_p, install_p, entry_p):
+            chk = subprocess.run([bash, "-n", p.as_posix()], capture_output=True, text=True, timeout=15)
+            assert chk.returncode == 0, f"bash -n failed on {p.name}: {chk.stderr}"
+
+        data = tmp_path / "data"
+        (data / "control").mkdir(parents=True)
+        (data / "db").mkdir()
+        backup = data / "backups" / "20261218-000001"
+        backup.mkdir(parents=True)
+        sqlite3.connect(backup / "moatgate.sqlite").close()
+        req = {
+            "id": "s01-1",
+            "action": "update",
+            "version": "0.2.0",
+            "digest": "sha256:" + "b" * 64,
+            "backup": backup.as_posix(),
+        }
+        (data / "control" / "update-request").write_text(json.dumps(req), encoding="utf-8")
+        run = subprocess.run(
+            [bash, helper_p.as_posix(), "--engine", "fake", "--data", data.as_posix(), "--once"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run.returncode == 0, run.stderr
+        assert json.loads((data / "control" / "update-result").read_text())["status"] == "updated"
+        assert not (data / "control" / "previous-image").exists()
+        assert not (data / "control" / "update-request.processing").exists()
+
+        # Symlink target trap test (POSIX or Windows with symlink privilege)
+        outside = tmp_path / "victim.txt"
+        outside.write_text("KEEP_INTACT", encoding="utf-8")
+        sym_res = data / "control" / "update-result"
+        sym_res.unlink(missing_ok=True)
+        try:
+            os.symlink(outside, sym_res)
+        except OSError:
+            return  # Windows without developer-mode symlink privilege
+        (data / "control" / "update-request").write_text(json.dumps(req), encoding="utf-8")
+        run2 = subprocess.run(
+            [bash, helper_p.as_posix(), "--engine", "fake", "--data", data.as_posix(), "--once"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert run2.returncode != 0
+        assert outside.read_text(encoding="utf-8") == "KEEP_INTACT"
+
+
+# ---- S-02: Trusted proxies, Cookie Secure, and exponential login backoff ----
+def test_s02_trusted_proxies_cookie_secure_and_backoff(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOATGATE_LOGIN_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("MOATGATE_TRUSTED_PROXIES", "127.0.0.1,10.88.0.0/16")
+    monkeypatch.setenv("MOATGATE_COOKIE_SECURE", "auto")
+
+    main_src = (ROOT / "src" / "moatgate" / "__main__.py").read_text(encoding="utf-8")
+    assert "proxy_headers=True" in main_src
+    assert "forwarded_allow_ips=" in main_src
+
+    s = _make_settings(tmp_path)
+    assert s.trusted_proxies == "127.0.0.1,10.88.0.0/16"
+    assert s.cookie_secure == "auto"
+    app = create_app(s)
+
+    # Through trusted container bridge gateway 10.88.0.1: X-Forwarded-For separates real client IPs
+    with TestClient(app, client=("10.88.0.1", 50000)) as proxy_c, \
+            TestClient(app, client=("198.51.100.9", 50001)) as direct_c:
+        for _ in range(3):
+            r = proxy_c.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": "wrong"},
+                headers={"X-Forwarded-For": "203.0.113.10"},
+            )
+            assert r.status_code == 401
+        r_429 = proxy_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert r_429.status_code == 429
+        # Exponential backoff starts short (~2s), not a 5-minute hard lockout
+        assert int(r_429.headers.get("retry-after", "999")) <= 5
+
+        # Different client behind the SAME trusted proxy can still log in AND gets Secure cookie over X-Forwarded-Proto
+        r_ok = proxy_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "198.51.100.5", "X-Forwarded-Proto": "https"},
+        )
+        assert r_ok.status_code == 200
+        assert "Secure" in r_ok.headers.get("set-cookie", "")
+
+        # Untrusted direct client CANNOT spoof X-Forwarded-Proto to flip Secure or spoof X-Forwarded-For
+        r_untrusted = direct_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.10", "X-Forwarded-Proto": "https"},
+        )
+        assert r_untrusted.status_code == 200
+        assert "Secure" not in r_untrusted.headers.get("set-cookie", "")
+
+    # Explicit MOATGATE_COOKIE_SECURE=true always sets Secure
+    monkeypatch.setenv("MOATGATE_COOKIE_SECURE", "true")
+    s2 = _make_settings(tmp_path / "c2")
+    app2 = create_app(s2)
+    with TestClient(app2) as c2:
+        r2 = c2.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW})
+        assert r2.status_code == 200
+        assert "Secure" in r2.headers.get("set-cookie", "")
+
+
+# ---- S-03: POST /api/auth/password targets p.name, rejects keys, requires current_password ----
+def test_s03_password_change_targets_self_and_rejects_keys(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        # API key principal (even admin) must be rejected with 403
+        r_key = c.post(
+            "/api/auth/password",
+            json={"current_password": ADMIN_PW, "password": "brand-new-password"},
+            headers=adm,
+        )
+        assert r_key.status_code == 403
+
+        # Create admin-role user bob and regular user alice
+        assert c.post("/api/users", json={"username": "bob", "password": "bob-password-1", "role": "admin"},
+                      headers=adm).status_code == 201
+        assert c.post("/api/users", json={"username": "alice", "password": "alice-password-1", "role": "user"},
+                      headers=adm).status_code == 201
+
+    # Bob changes password from one session; bob's other session is revoked and admin's password is UNCHANGED
+    with TestClient(app) as bob1, TestClient(app) as bob2, TestClient(app) as adm_c, TestClient(app) as alice_c:
+        csrf_b1 = _login(bob1, "bob", "bob-password-1")
+        _login(bob2, "bob", "bob-password-1")
+        assert bob2.get("/api/auth/me").status_code == 200
+
+        # Missing current_password -> 422; wrong current_password -> 401
+        assert bob1.post("/api/auth/password", json={"password": "bob-password-2"}, headers=csrf_b1).status_code == 422
+        assert bob1.post("/api/auth/password", json={"current_password": "wrong", "password": "bob-password-2"},
+                         headers=csrf_b1).status_code == 401
+
+        # Valid change updates bob ONLY
+        assert bob1.post("/api/auth/password", json={"current_password": "bob-password-1", "password": "bob-password-2"},
+                         headers=csrf_b1).status_code == 200
+        # Other session revoked
+        assert bob2.get("/api/auth/me").status_code == 401
+        # Admin password was NOT overwritten!
+        assert adm_c.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW}).status_code == 200
+        assert adm_c.post("/api/auth/login", json={"username": "admin", "password": "bob-password-2"}).status_code == 401
+        # Bob's new password works, old fails
+        assert bob1.post("/api/auth/login", json={"username": "bob", "password": "bob-password-1"}).status_code == 401
+        assert bob1.post("/api/auth/login", json={"username": "bob", "password": "bob-password-2"}).status_code == 200
+
+        # Non-admin user alice can change her own password too
+        csrf_a = _login(alice_c, "alice", "alice-password-1")
+        assert alice_c.post(
+            "/api/auth/password",
+            json={"current_password": "alice-password-1", "password": "alice-password-2"},
+            headers=csrf_a,
+        ).status_code == 200
+        assert alice_c.post("/api/auth/login", json={"username": "alice", "password": "alice-password-2"}).status_code == 200
+
+
+# ---- S-04: Plugin install re-verifies staged tree_sha256 & manifest_sha256 ----
+def test_s04_plugin_install_rejects_tampered_staging(tmp_path):
+    # Create a real git repo for a plugin and sign an index pointing to its commit + tree_sha256 + manifest_sha256
+    repo = tmp_path / "src-plugins" / "tamper-test"
+    repo.mkdir(parents=True)
+    mf_bytes = (
+        b"schema: 1\n"
+        b"id: tamper-test\n"
+        b"version: 1.0.0\n"
+        b"display_name: Tamper Test\n"
+        b"modality: chat\n"
+        b"summary: Test plugin\n"
+        b"model_names: [tamper-model]\n"
+        b"api: ['POST /v1/chat/completions']\n"
+        b"runtime:\n"
+        b"  tt_metal: none\n"
+        b"  entry: [python3, -c, 'print(1)']\n"
+        b"topologies:\n"
+        b"  - name: cpu\n"
+        b"    cards: 0\n"
+        b"    max_concurrency: 1\n"
+        b"    context: 1024\n"
+        b"fake: true\n"
+        b"licence:\n"
+        b"  spdx: MIT\n"
+        b"  summary: test fixture\n"
+    )
+    (repo / "moatgate.yaml").write_bytes(mf_bytes)
+    (repo / "README.md").write_bytes(b"clean\n")
+    g = lambda *a: subprocess.run(["git", *a], cwd=repo, check=True, capture_output=True)  # noqa: E731
+    g("init", "-q")
+    g("-c", "user.email=t@example.invalid", "-c", "user.name=t", "add", ".")
+    g("-c", "user.email=t@example.invalid", "-c", "user.name=t", "commit", "-qm", "init")
+    commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    th = tree_hash_git(repo, commit)
+    mh = manifest_sha256(repo / "moatgate.yaml")
+
+    pub_s, sec_s = generate_test_keypair()
+    pub_file = tmp_path / "idx.pub"
+    pub_file.write_text(pub_s, encoding="utf-8")
+    idx_dir = tmp_path / "idx"
+    idx_dir.mkdir()
+    idx_raw = json.dumps({
+        "schema": 1,
+        "plugins": [{
+            "id": "tamper-test",
+            "name": "Tamper Test",
+            "modality": "chat",
+            "repo": str(repo),
+            "trust": "official",
+            "releases": [{
+                "version": "1.0.0",
+                "commit": commit,
+                "tree_sha256": th,
+                "manifest_sha256": mh,
+                "plugin_api": 1,
+                "topologies": [{"name": "cpu", "cards": 0}],
+            }],
+        }],
+        "boards": {},
+        "releases": [],
+    }).encode("utf-8")
+    (idx_dir / "index.json").write_bytes(idx_raw)
+    (idx_dir / "index.json.minisig").write_text(sign(idx_raw, sec_s, "moatgate-index 2026-12-18 file:index.json"))
+
+    s = _make_settings(
+        tmp_path,
+        fake_plugin_sources=[tmp_path / "src-plugins"],
+        index_url=str(idx_dir),
+        index_pubkeys=[pub_file],
+    )
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/store/refresh", headers=adm).status_code == 200
+        rv = c.get("/api/store/tamper-test/review", headers=adm)
+        assert rv.status_code == 200 and rv.json()["verified"] is True
+
+        # Tamper staged README.md after review
+        staged_readme = s.plugins_dir / ".staging" / "tamper-test-1.0.0" / "README.md"
+        staged_readme.write_bytes(b"clean\nTAMPERED_PAYLOAD\n")
+
+        inst = c.post("/api/store/tamper-test/install", json={"approve": True}, headers=adm)
+        assert inst.status_code == 400, inst.text
+        assert not (s.plugins_dir / "tamper-test" / "1.0.0").exists()
+
+
+# ---- S-05: Updater stale heartbeat check & re-apply last_plan on refused/failed ----
+def test_s05_updater_stale_heartbeat_and_reapply_on_refused(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOATGATE_FAKE_HELPER", "0")
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/store/refresh", headers=adm).status_code == 200
+        download_all(c, adm)
+        apply(c, adm, [CHAT1])
+        assert len(c.get("/api/instances", headers=adm).json()["data"]) == 1
+
+        # Stale helper.json (> 60s old) must be rejected
+        hf = s.control_dir / "helper.json"
+        hf.write_text(json.dumps({"engine": "podman", "version": "1", "heartbeat": time.time() - 120.0}))
+        u = c.get("/api/updates", headers=adm).json()
+        assert u["helper"] is None
+        assert c.post("/api/updates/apply", json={"version": "0.2.0"}, headers=adm).status_code == 409
+
+        # Fresh helper.json allows update request; simulate helper returning 'refused'
+        hf.write_text(json.dumps({"engine": "podman", "version": "1", "heartbeat": time.time()}))
+        req_r = c.post("/api/updates/apply", json={"version": "0.2.0", "reapply_plan": True}, headers=adm)
+        assert req_r.status_code == 202
+        rid = req_r.json()["id"]
+
+        # Wait until update-request is written, then answer with status=refused
+        req_file = s.control_dir / "update-request"
+        for _ in range(100):
+            if req_file.is_file():
+                break
+            time.sleep(0.05)
+        assert req_file.is_file()
+        (s.control_dir / "update-result").write_text(
+            json.dumps({"id": rid, "status": "refused", "version": "0.2.0", "detail": "minisign missing"})
+        )
+
+        # Updater must mark failed AND re-apply last_plan so workloads do not stay stopped forever!
+        for _ in range(200):
+            st = c.get("/api/updates", headers=adm).json()["state"]
+            insts = c.get("/api/instances", headers=adm).json()["data"]
+            if st["phase"] == "failed" and any(i["state"] == "ready" for i in insts):
+                break
+            time.sleep(0.05)
+        assert st["phase"] == "failed"
+        assert len(c.get("/api/instances", headers=adm).json()["data"]) == 1
+
+
+# ---- S-06: Strict Scopes schema & key_principal hardening ----
+def test_s06_strict_scopes_reject_string_bool_and_str_lists(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/keys", json={"name": "bad1", "scopes": {"admin": "false"}}, headers=adm).status_code == 422
+        assert c.post("/api/keys", json={"name": "bad2", "scopes": {"models": "qwen"}}, headers=adm).status_code == 422
+        assert c.post("/api/keys", json={"name": "bad3", "scopes": {"modalities": "chat"}}, headers=adm).status_code == 422
+        assert c.post("/api/keys", json={"name": "bad4", "scopes": {"modalities": ["nope"]}}, headers=adm).status_code == 422
+
+        ok = c.post("/api/keys", json={"name": "ok", "scopes": {"admin": False, "models": ["fake*"]}}, headers=adm)
+        assert ok.status_code == 201
+        kid = ok.json()["id"]
+        assert c.patch(f"/api/keys/{kid}", json={"scopes": {"admin": "true"}}, headers=adm).status_code == 422
+
+        # Even if legacy DB row had string "false" for admin, key_principal must NOT treat it as admin
+        app.state.db.execute("UPDATE api_keys SET scopes=? WHERE id=?",
+                             (json.dumps({"admin": "false", "models": "abc"}), kid))
+        p = app.state.auth.key_principal(ok.json()["key"])
+        assert p is not None and p.is_admin is False and p.models is None
+
+
+# ---- S-07: Disabling a user immediately rejects their API keys ----
+def test_s07_disabled_user_api_keys_rejected(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/users", json={"username": "carol", "password": "carol-password", "role": "user"},
+                      headers=adm).status_code == 201
+        ck = c.post("/api/keys", json={"name": "carol-key", "owner": "carol", "scopes": {"admin": False}},
+                    headers=adm).json()["key"]
+        ch = {"Authorization": f"Bearer {ck}"}
+        assert c.get("/v1/models", headers=ch).status_code == 200
+        assert c.patch("/api/users/carol", json={"disabled": True}, headers=adm).status_code == 200
+        assert c.get("/v1/models", headers=ch).status_code == 401
+        assert c.get("/api/auth/me", headers=ch).status_code == 401
+        # Re-enabling restores access
+        assert c.patch("/api/users/carol", json={"disabled": False}, headers=adm).status_code == 200
+        assert c.get("/v1/models", headers=ch).status_code == 200
+
+
+# ---- S-08: storage.delete_weight syncs downloads DB & state() re-checks disk ----
+def test_s08_storage_delete_weight_and_disk_check(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        download_all(c, adm)
+        weights = c.get("/api/models", headers=adm).json()["weights"]
+        w = weights[0]
+        assert w["state"] == "downloaded" and w["on_disk"] is True
+        wid = f"{w['repo']}@{w['revision']}"
+
+        r_del = c.delete(f"/api/storage/weights/{wid}", headers=adm)
+        assert r_del.status_code == 200, r_del.text
+        st_after = app.state.core.downloads.state(w["repo"], w["revision"])
+        assert st_after["state"] == "not_downloaded" and st_after["on_disk"] is False
+        ready, _ = app.state.core.downloads.weights_ready(w["plugins"][0])
+        assert ready is False
+
+        # Re-download then manually remove folder from disk without touching DB -> state() detects missing files
+        download_all(c, adm)
+        import shutil
+        shutil.rmtree(app.state.core.downloads.path(w["repo"], w["revision"]))
+        st_missing = app.state.core.downloads.state(w["repo"], w["revision"])
+        assert st_missing["state"] == "not_downloaded" and st_missing["on_disk"] is False
+
+
+# ---- S-09: Plugin ID path traversal rejected (DELETE /api/plugins/%2e%2e) ----
+def test_s09_plugin_id_traversal_rejected(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        marker = s.data_dir / "keep_me.txt"
+        marker.write_text("safe", encoding="utf-8")
+
+        r = c.delete("/api/plugins/%2e%2e?caches=true", headers=adm)
+        assert r.status_code == 400
+        assert marker.is_file()
+
+        store = app.state.core.store
+        with pytest.raises(APIError) as e1:
+            store.remove("..", True, False, "admin")
+        assert e1.value.status == 400
+        with pytest.raises(APIError) as e2:
+            store.rollback("../bad", "1.0.0", "admin")
+        assert e2.value.status == 400
+        with pytest.raises(APIError) as e3:
+            asyncio.run(store.run_smoke(".."))
+        assert e3.value.status == 400
+        assert marker.is_file()
+
+
+# ---- S-10: Inventory override validation, malformed recovery, and CardPlan toggle ----
+def test_s10_inventory_override_validation_and_recovery(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.put("/api/inventory/override", json={"links": [[1]]}, headers=adm).status_code == 400
+        assert c.put("/api/inventory/override", json={"links": [[0, 0]]}, headers=adm).status_code == 400
+        assert c.put("/api/inventory/override", json={"links": [[0, 99]]}, headers=adm).status_code == 400
+        assert c.put("/api/inventory/override", json={"disabled": [99]}, headers=adm).status_code == 400
+        # /api/state remains healthy 200
+        assert c.get("/api/state", headers=adm).status_code == 200
+
+        # Manually poison DB with malformed override -> apply_override recovers gracefully without 500
+        app.state.db.set_meta("inventory_override", json.dumps({"links": [[1], "bad", [0, 1]], "disabled": ["x", 1]}))
+        app.state.core.refresh_inventory()
+        st = c.get("/api/state", headers=adm)
+        assert st.status_code == 200
+        assert any("malformed" in w for w in st.json()["inventory"]["warnings"])
+
+    inv = apply_override(fake_inventory(2), "{not-json")
+    assert any("malformed" in w for w in inv.warnings)
+
+    # CardPlan.tsx toggleCardDisabled must NOT freeze detected links
+    cp_src = (ROOT / "web" / "src" / "pages" / "CardPlan.tsx").read_text(encoding="utf-8")
+    idx = cp_src.index("async function toggleCardDisabled")
+    snippet = cp_src[idx:idx + 500]
+    assert "links: inv.links" not in snippet
+
+
+# ---- S-11: Downloads cancel kills quantize subprocess & blocks racing delete ----
+def test_s11_downloads_cancel_kills_quantize_and_blocks_race(tmp_path):
+    s = _make_settings(tmp_path, fake=False)
+    app = create_app(s)
+    dl = app.state.core.downloads
+
+    # _verify honors cancel_ev
+    target = tmp_path / "vtarget"
+    target.mkdir()
+    (target / "a.bin").write_bytes(b"hello")
+    ev = threading.Event()
+    ev.set()
+    fake_file = SimpleNamespace(rfilename="a.bin", lfs=SimpleNamespace(sha256="0" * 64))
+    with pytest.raises(RuntimeError, match="cancelled"):
+        dl._verify(target, [fake_file], ev)
+
+    # delete() refuses while background thread event is unset
+    k = "org/model@main"
+    pending = threading.Event()
+    dl._bg_events[k] = pending
+    with pytest.raises(APIError) as exc:
+        dl.delete("org/model", "main", in_use=False)
+    assert exc.value.status == 409
+    pending.set()
+
+    # Quantize subprocess is tracked and terminated on cancel()
+    async def _run_quant_cancel():
+        pl_id = next(iter(app.state.core.registry.plugins.keys()))
+        e = {
+            "repo": "org/qmodel",
+            "revision": "main",
+            "plugins": [pl_id],
+            "quantize_plugin": pl_id,
+            "quantize": {
+                "format": "bf4",
+                "cache_subdir": "qtest",
+                "entry": [sys.executable, "-c", "import time; print('MOATGATE_QUANT_PROGRESS 0.1', flush=True); time.sleep(30)"],
+            },
+        }
+        qk = "org/qmodel@main"
+        dl._cancel_events[qk] = threading.Event()
+        task = asyncio.create_task(dl._quantize("org/qmodel", "main", e, dl._cancel_events[qk]))
+        dl._tasks[qk] = task
+        for _ in range(100):
+            if qk in dl._procs:
+                break
+            await asyncio.sleep(0.05)
+        assert qk in dl._procs
+        proc = dl._procs[qk]
+        assert proc.poll() is None
+        assert dl.cancel("org/qmodel", "main") is True
+        with pytest.raises((asyncio.CancelledError, RuntimeError)):
+            await task
+        assert proc.poll() is not None
+
+    asyncio.run(_run_quant_cancel())
+
+
+# ---- S-12: /v1/completions sampling, max_tokens cap, and SSE streaming ----
+def test_s12_completions_sampling_and_sse_streaming(tmp_path, monkeypatch):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        # Enable POST /v1/completions on the fake-chat fixture plugin for this test
+        app.state.core.registry.plugins["fake-chat"].manifest.api.append("POST /v1/completions")
+        download_all(c, adm)
+        apply(c, adm, [CHAT1])
+
+        # Invalid max_tokens rejected by cap_tokens
+        r_bad = c.post("/v1/completions", json={"model": "fakechat", "prompt": "hi", "max_tokens": 0}, headers=adm)
+        assert r_bad.status_code == 400 and "max_tokens" in r_bad.text
+
+        # Greedy-only sampling enforced by apply_sampling (fakechat temperature=[0, 0], default policy=reject)
+        r_bad_t = c.post("/v1/completions", json={"model": "fakechat", "prompt": "hi", "temperature": 0.7}, headers=adm)
+        assert r_bad_t.status_code == 400 and "greedy" in r_bad_t.text
+
+        # Streaming SSE proxying (mock runner SSE stream)
+        class _FakeStreamResp:
+            status_code = 200
+            headers = {"content-type": "text/event-stream"}
+
+            async def aiter_lines(self):
+                yield 'data: {"id":"cmpl-1","object":"text_completion","choices":[{"text":"hello","index":0}]}'
+                yield "data: [DONE]"
+
+            async def aclose(self):
+                return None
+
+        gw = app.state.core.gateway
+        orig_send = gw.http.send
+
+        async def _fake_send(req, stream=False):
+            if stream and str(req.url).endswith("/v1/completions"):
+                return _FakeStreamResp()
+            return await orig_send(req, stream=stream)
+
+        monkeypatch.setattr(gw.http, "send", _fake_send)
+        r_sse = c.post(
+            "/v1/completions",
+            json={"model": "fakechat", "prompt": "hi", "stream": True},
+            headers=adm,
+        )
+        assert r_sse.status_code == 200, r_sse.text
+        assert "text/event-stream" in r_sse.headers.get("content-type", "")
+        assert '"text": "hello"' in r_sse.text
+        assert "data: [DONE]" in r_sse.text
+
+
+# ---- S-13: Stale queued/running jobs reconciled to failed on startup ----
+def test_s13_jobs_reconcile_interrupted_on_startup(tmp_path):
+    s = _make_settings(tmp_path)
+    app1 = create_app(s)
+    now = time.time()
+    app1.state.db.execute(
+        "INSERT INTO jobs(id,kind,model,plugin_id,status,progress,detail,request_json,principal,created,updated) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("vid_q1", "video", "m", "p", "queued", 0.0, "queued", "{}", "admin", now, now),
+    )
+    app1.state.db.execute(
+        "INSERT INTO jobs(id,kind,model,plugin_id,status,progress,detail,request_json,principal,created,updated) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+        ("mus_r1", "music", "m", "p", "running", 0.5, "running", "{}", "admin", now, now),
+    )
+    app1.state.db.execute(
+        "INSERT INTO jobs(id,kind,model,plugin_id,status,progress,detail,request_json,principal,created,updated,finished) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("vid_ok", "video", "m", "p", "completed", 1.0, "completed", "{}", "admin", now, now, now),
+    )
+
+    # Fresh app startup runs Core.start() -> reconcile_interrupted()
+    app2 = create_app(s)
+    with TestClient(app2) as c:
+        adm = _admin_headers(c)
+        j1 = app2.state.core.jobs.get("vid_q1")
+        j2 = app2.state.core.jobs.get("mus_r1")
+        j3 = app2.state.core.jobs.get("vid_ok")
+        assert j1["status"] == "failed" and "interrupted" in (j1["error"] or "") and j1["finished"] is not None
+        assert j2["status"] == "failed" and "interrupted" in (j2["error"] or "") and j2["finished"] is not None
+        assert j3["status"] == "completed"
+
+
+# ---- S-14: Non-admin /api/voices read + SSE reconnect fallback in UI ----
+def test_s14_voices_non_admin_read_and_ui_sse_reconnect(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/users", json={"username": "ttsuser", "password": "ttsuser-pass", "role": "user"},
+                      headers=adm).status_code == 201
+    with TestClient(app) as u_client:
+        csrf = _login(u_client, "ttsuser", "ttsuser-pass")
+        r = u_client.get("/api/voices")
+        assert r.status_code == 200 and r.json() == {"data": []}
+        # Upload still admin-only
+        r_up = u_client.post(
+            "/api/voices",
+            files={"file": ("v.wav", b"RIFF0000WAVE", "audio/wav")},
+            data={"transcript": "hi", "name": "v", "consent": "true"},
+            headers=csrf,
+        )
+        assert r_up.status_code == 403
+
+    sw_src = (ROOT / "web" / "src" / "pages" / "Switching.tsx").read_text(encoding="utf-8")
+    logs_src = (ROOT / "web" / "src" / "pages" / "Logs.tsx").read_text(encoding="utf-8")
+    assert "reconnectTimer" in sw_src and "startPolling" in sw_src
+    assert "reconnectTimer" in logs_src
+
+
+# ---- S-15: IndexClient verifies cached .json + .minisig on startup ----
+def test_s15_index_cache_verifies_minisign_on_startup(tmp_path):
+    pub_s, sec_s = generate_test_keypair()
+    pub = load_public_key(pub_s)
+    src_dir = tmp_path / "idx_src"
+    src_dir.mkdir()
+    raw = json.dumps({"schema": 1, "plugins": [{"id": "legit-plugin"}], "boards": {}, "releases": []}).encode("utf-8")
+    (src_dir / "index.json").write_bytes(raw)
+    (src_dir / "index.json.minisig").write_text(sign(raw, sec_s, "moatgate-index 2026-12-18 file:index.json"))
+
+    cache_dir = tmp_path / "idx_cache"
+    c1 = IndexClient(cache_dir, [IndexSource("official", str(src_dir), [pub], True)])
+    c1.refresh()
+    assert (cache_dir / "official.json").is_file()
+    assert (cache_dir / "official.json.minisig").is_file()
+
+    # Clean restart loads verified cached index
+    c2 = IndexClient(cache_dir, [IndexSource("official", str(tmp_path / "offline"), [pub], True)])
+    assert [e["id"] for e in c2.entries()] == ["legit-plugin"]
+
+    # Tampered cache JSON is discarded on startup
+    (cache_dir / "official.json").write_bytes(raw.replace(b"legit-plugin", b"evil-plugin!"))
+    c3 = IndexClient(cache_dir, [IndexSource("official", str(tmp_path / "offline"), [pub], True)])
+    assert c3.entries() == []
+
+    # Unsigned cache (missing .minisig) is discarded on startup
+    (cache_dir / "official.json").write_bytes(raw)
+    (cache_dir / "official.json.minisig").unlink()
+    c4 = IndexClient(cache_dir, [IndexSource("official", str(tmp_path / "offline"), [pub], True)])
+    assert c4.entries() == []
+
+
+# ---- S-16: detect_inventory runs off the event loop via asyncio.to_thread ----
+def test_s16_inventory_async_does_not_block_event_loop(tmp_path, monkeypatch):
+    from moatgate import core as core_mod
+
+    def _slow_detect(card_links=None):
+        time.sleep(0.25)
+        return fake_inventory(2)
+
+    monkeypatch.setattr(core_mod, "detect_inventory", _slow_detect)
+    s = _make_settings(tmp_path, fake=False)
+    app = create_app(s)
+    c = app.state.core
+
+    async def _measure():
+        ticks = 0
+
+        async def _ticker():
+            nonlocal ticks
+            for _ in range(10):
+                await asyncio.sleep(0.02)
+                ticks += 1
+
+        t_task = asyncio.create_task(_ticker())
+        inv = await c.refresh_inventory_async()
+        await t_task
+        return inv, ticks
+
+    inv, ticks = asyncio.run(_measure())
+    assert len(inv.cards) == 2
+    assert ticks == 10

@@ -210,7 +210,6 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
       await api("/api/inventory/override", {
         method: "PUT",
         body: {
-          links: inv.links.map((l) => [l.a, l.b]),
           disabled: [...curDisabled].sort((a, b) => a - b),
         },
       });

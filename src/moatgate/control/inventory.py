@@ -319,12 +319,50 @@ def apply_override(inv: Inventory, override_json: str | None) -> Inventory:
     """Admin override (e.g. "cable 2 unplugged", a disabled card): {"links": [[0,1]], "disabled": [3]}."""
     if not override_json:
         return inv
-    o = json.loads(override_json)
-    if "links" in o:
-        inv.links = [Link(a, b) for a, b in o["links"]]
-    for i in o.get("disabled", []):
-        c = inv.card(i)
-        if c:
-            c.enabled = False
-    inv.source += " + admin override"
+    try:
+        o = json.loads(override_json)
+    except (ValueError, TypeError):
+        inv.warnings.append("ignored malformed inventory_override JSON")
+        return inv
+    if not isinstance(o, dict):
+        inv.warnings.append("ignored malformed inventory_override (expected JSON object)")
+        return inv
+    applied = False
+    if "links" in o and o["links"] is not None:
+        raw_links = o["links"]
+        if isinstance(raw_links, list):
+            parsed_links: list[Link] = []
+            bad = 0
+            for item in raw_links:
+                if (
+                    isinstance(item, (list, tuple))
+                    and len(item) == 2
+                    and isinstance(item[0], int)
+                    and not isinstance(item[0], bool)
+                    and isinstance(item[1], int)
+                    and not isinstance(item[1], bool)
+                    and item[0] != item[1]
+                ):
+                    parsed_links.append(Link(item[0], item[1]))
+                else:
+                    bad += 1
+            if bad:
+                inv.warnings.append(f"ignored {bad} malformed link entry(ies) in inventory_override")
+            inv.links = parsed_links
+            applied = True
+        else:
+            inv.warnings.append("ignored malformed links field in inventory_override")
+    if "disabled" in o and o["disabled"] is not None:
+        raw_dis = o["disabled"]
+        if isinstance(raw_dis, list):
+            for i in raw_dis:
+                if isinstance(i, int) and not isinstance(i, bool):
+                    c = inv.card(i)
+                    if c:
+                        c.enabled = False
+            applied = True
+        else:
+            inv.warnings.append("ignored malformed disabled field in inventory_override")
+    if applied:
+        inv.source += " + admin override"
     return inv

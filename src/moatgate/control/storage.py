@@ -161,8 +161,20 @@ class StorageManager:
                 raise APIError(409, "invalid_request_error", f"weights '{model_id}' are used by the active plan")
         if not target.exists():
             raise APIError(404, "not_found_error", f"weights '{model_id}' not found")
+        # Refuse deleting weights that are actively downloading or quantizing.
+        for dk, task in list(self.core.downloads._tasks.items()):
+            if task.done():
+                continue
+            dl_path = (self.core.settings.models_dir / dk).resolve()
+            if dl_path == target or dl_path.is_relative_to(target) or target.is_relative_to(dl_path):
+                raise APIError(409, "invalid_request_error",
+                               f"weights '{model_id}' are currently downloading or quantizing; cancel first")
         freed, _ = _dir_size_bytes(target)
         shutil.rmtree(target)
+        self.core.db.execute(
+            "DELETE FROM downloads WHERE key=? OR key LIKE ?",
+            (model_id, f"{model_id}/%"),
+        )
         self.core.db.event("storage.delete_weight", {"model": model_id, "freed_bytes": freed}, principal)
         return {"deleted": model_id, "freed_bytes": freed}
 

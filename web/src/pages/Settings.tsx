@@ -3,6 +3,7 @@ import { api, Inventory, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 export default function Settings({ state, onLogout }: { state: StateInfo; onLogout: () => void }) {
+  const [curPw, setCurPw] = useState("");
   const [pw, setPw] = useState("");
   const [msg, setMsg] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -137,9 +138,18 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
 
         <section className="side col" aria-label="Security">
           <div className="panel">
-            <h2>Admin password</h2>
+            <h2>Change password</h2>
+            <label className="field">Current password<input type="password" value={curPw} onChange={(e) => setCurPw(e.target.value)} autoComplete="current-password" /></label>
             <label className="field">New password (8+ characters)<input type="password" value={pw} onChange={(e) => setPw(e.target.value)} autoComplete="new-password" /></label>
-            <button className="btn" disabled={pw.length < 8} onClick={() => api("/api/auth/password", { body: { password: pw } }).then(() => { setPw(""); setMsg("Password changed."); }).catch((e) => setErr(e.message))}>Change password</button>
+            <button
+              className="btn"
+              disabled={!curPw || pw.length < 8}
+              onClick={() => api("/api/auth/password", { body: { current_password: curPw, password: pw } })
+                .then(() => { setCurPw(""); setPw(""); setErr(null); setMsg("Password changed. Sign in again with your new password."); onLogout(); })
+                .catch((e) => setErr(e.message))}
+            >
+              Change password
+            </button>
           </div>
 
           <div className="panel" aria-label="Two-Factor Authentication">

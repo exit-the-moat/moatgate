@@ -36,6 +36,23 @@ class JobManager:
         self._tasks: dict[str, asyncio.Task] = {}
         self._targets: dict[str, Target] = {}
 
+    def reconcile_interrupted(self) -> int:
+        """Mark any stale queued/running jobs left over from a prior crash/restart as failed."""
+        rows = self.core.db.all("SELECT id, kind FROM jobs WHERE status IN ('queued', 'running')")
+        if not rows:
+            return 0
+        now = time.time()
+        self.core.db.execute(
+            "UPDATE jobs SET status='failed', detail='interrupted by server restart', "
+            "error='interrupted by server restart', updated=?, finished=? "
+            "WHERE status IN ('queued', 'running')",
+            (now, now),
+        )
+        for r in rows:
+            self.core.db.event(f"job.{r['kind']}.interrupted", {"id": r["id"]})
+        log.warning("reconciled %d interrupted job(s) from prior run", len(rows))
+        return len(rows)
+
     def _row_to_dict(self, row) -> dict[str, Any]:
         req = json.loads(row["request_json"])
         res = json.loads(row["result_json"]) if row["result_json"] else None

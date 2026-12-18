@@ -175,21 +175,41 @@ class IndexClient:
         self.sources = valid_sources
         self.states: dict[str, IndexState] = {s.name: IndexState(source=s.url) for s in valid_sources}
         root = cache_dir.resolve()
-        for s in valid_sources:  # last verified copy
+        for s in valid_sources:  # last verified copy (must pass minisign signature verification on load)
             f = (cache_dir / f"{s.name}.json").resolve()
-            if not f.is_relative_to(root):
+            sig_f = (cache_dir / f"{s.name}.json.minisig").resolve()
+            meta_f = (cache_dir / f"{s.name}.meta.json").resolve()
+            if not f.is_relative_to(root) or not sig_f.is_relative_to(root):
                 continue
             if f.is_file():
                 st = self.states[s.name]
                 try:
-                    cached = json.loads(f.read_text(encoding="utf-8"))
-                    if not isinstance(cached, dict) or not isinstance(cached.get("data"), dict):
-                        raise ValueError("invalid cached index payload")
-                    st.data, st.verified_at, st.trusted_comment = (
-                        cached["data"], cached.get("verified_at"), cached.get("tc")
-                    )
-                except (OSError, ValueError, TypeError, KeyError) as e:
-                    log.warning("ignoring corrupt cached index %s: %s", f, e)
+                    if not s.keys:
+                        raise MinisignError("no public key configured for cached index")
+                    if not sig_f.is_file():
+                        raise MinisignError("cached index signature (.minisig) missing")
+                    if f.stat().st_size > MAX_INDEX_BYTES or sig_f.stat().st_size > MAX_INDEX_BYTES:
+                        raise ValueError("cached index exceeds size limit")
+                    raw = f.read_bytes()
+                    sig = sig_f.read_text(encoding="utf-8")
+                    tc = verify(raw, sig, s.keys)
+                    data = json.loads(raw)
+                    if not isinstance(data, dict) or data.get("schema") != 1:
+                        raise ValueError("invalid cached index payload or schema")
+                    verified_at = f.stat().st_mtime
+                    if meta_f.is_relative_to(root) and meta_f.is_file():
+                        try:
+                            meta = json.loads(meta_f.read_text(encoding="utf-8"))
+                            if isinstance(meta, dict):
+                                if isinstance(meta.get("verified_at"), (int, float)):
+                                    verified_at = float(meta["verified_at"])
+                                if isinstance(meta.get("source"), str) and meta["source"]:
+                                    st.source = meta["source"]
+                        except (OSError, ValueError, TypeError):
+                            pass
+                    st.data, st.verified_at, st.trusted_comment = data, verified_at, tc
+                except (OSError, MinisignError, ValueError, TypeError, KeyError) as e:
+                    log.warning("ignoring untrusted or corrupt cached index %s: %s", f, e)
 
     def refresh(self) -> dict[str, IndexState]:
         """Try each URL of a source in order; the first index that downloads and verifies wins. A mirror can't change
@@ -224,11 +244,16 @@ class IndexClient:
                 st.data, st.verified_at, st.error, st.trusted_comment = data, time.time(), None, tc
                 st.source = url
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
+                cache_root = self.cache_dir.resolve()
                 cache_path = (self.cache_dir / f"{s.name}.json").resolve()
-                if not cache_path.is_relative_to(self.cache_dir.resolve()):
+                sig_path = (self.cache_dir / f"{s.name}.json.minisig").resolve()
+                meta_path = (self.cache_dir / f"{s.name}.meta.json").resolve()
+                if not cache_path.is_relative_to(cache_root) or not sig_path.is_relative_to(cache_root):
                     raise ValueError(f"invalid cache path for index '{s.name}'")
-                cache_path.write_text(json.dumps(
-                    {"data": data, "verified_at": st.verified_at, "tc": tc, "source": url}), encoding="utf-8")
+                cache_path.write_bytes(raw)
+                sig_path.write_text(sig, encoding="utf-8")
+                if meta_path.is_relative_to(cache_root):
+                    meta_path.write_text(json.dumps({"verified_at": st.verified_at, "source": url}), encoding="utf-8")
                 break
             else:
                 st.error = " | ".join(errors)

@@ -14,12 +14,15 @@ from __future__ import annotations
 import asyncio
 import fnmatch
 import hashlib
+import inspect
 import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -36,12 +39,49 @@ def dl_key(repo: str, revision: str) -> str:
     return f"{repo}@{revision}"
 
 
+def _terminate_proc(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGTERM)
+        else:
+            proc.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+    try:
+        proc.wait(timeout=2.0)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 class Downloads:
     def __init__(self, settings: Settings, db: DB, registry: Registry):
         self.s = settings
         self.db = db
         self.reg = registry
         self._tasks: dict[str, asyncio.Task] = {}
+        self._procs: dict[str, subprocess.Popen] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._bg_events: dict[str, threading.Event] = {}
 
     # ---- secrets ----
     @property
@@ -135,8 +175,13 @@ class Downloads:
     def state(self, repo: str, revision: str) -> dict:
         k = dl_key(repo, revision)
         r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
-        if (not r or r["state"] in ("not_downloaded", "failed")) and k not in self._tasks:
-            if self._has_weights_on_disk(repo, revision):
+        active = k in self._tasks and not self._tasks[k].done()
+        has_disk = self._has_weights_on_disk(repo, revision)
+        if not active:
+            if r and r["state"] == "downloaded" and not has_disk:
+                self.db.execute("DELETE FROM downloads WHERE key=?", (k,))
+                r = None
+            elif (not r or r["state"] in ("not_downloaded", "failed")) and has_disk:
                 self._set(repo, revision, "downloaded", 1.0, None)
                 r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
         acc = self.db.one("SELECT principal, ts, licence FROM licence_acceptances WHERE repo=? AND revision=? "
@@ -144,7 +189,7 @@ class Downloads:
         st_name = r["state"] if r else "not_downloaded"
         return {
             "state": st_name,
-            "on_disk": st_name == "downloaded" or self._has_weights_on_disk(repo, revision),
+            "on_disk": has_disk,
             "progress": r["progress"] if r else 0.0,
             "error": r["error"] if r else None,
             "licence_accepted": {"by": acc["principal"], "ts": acc["ts"], "licence": acc["licence"]} if acc else None,
@@ -203,6 +248,7 @@ class Downloads:
         self.db.event("download.start", {"repo": repo, "revision": revision, "licence": e["licence"]}, principal)
         self._set(repo, revision, "downloading", 0.0)
         k = dl_key(repo, revision)
+        self._cancel_events[k] = threading.Event()
         self._tasks[k] = asyncio.create_task(self._run(repo, revision, e))
         return self.find_declared(repo, revision)
 
@@ -220,46 +266,68 @@ class Downloads:
         self.db.event("download.quantize.start", {"repo": repo, "revision": revision}, principal)
         self._set(repo, revision, "quantizing", 0.0)
         k = dl_key(repo, revision)
+        self._cancel_events[k] = threading.Event()
         self._tasks[k] = asyncio.create_task(self._run_quantize_only(repo, revision, e))
         return self.find_declared(repo, revision)
 
     async def _run_quantize_only(self, repo: str, revision: str, e: dict) -> None:
+        k = dl_key(repo, revision)
+        cancel_ev = self._cancel_events.setdefault(k, threading.Event())
         try:
-            await self._quantize(repo, revision, e)
+            await self._quantize(repo, revision, e, cancel_ev)
             self._set(repo, revision, "downloaded", 1.0)
             self.db.event("download.quantized", {"repo": repo, "revision": revision})
         except asyncio.CancelledError:
+            cancel_ev.set()
+            proc = self._procs.get(k)
+            if proc:
+                _terminate_proc(proc)
             self._set(repo, revision, "downloaded", 1.0, "quantize cancelled")
             raise
         except Exception as ex:  # noqa: BLE001
+            if cancel_ev.is_set():
+                self._set(repo, revision, "downloaded", 1.0, "quantize cancelled")
+                return
             log.exception("quantize %s failed", repo)
             self._set(repo, revision, "failed", 0.0, f"quantize failed: {type(ex).__name__}: {ex}")
             self.db.event("download.quantize.failed", {"repo": repo, "revision": revision, "error": str(ex)})
         finally:
-            self._tasks.pop(dl_key(repo, revision), None)
+            self._tasks.pop(k, None)
+            self._cancel_events.pop(k, None)
 
     async def _run(self, repo: str, revision: str, e: dict) -> None:
+        k = dl_key(repo, revision)
+        cancel_ev = self._cancel_events.setdefault(k, threading.Event())
         try:
             if self.s.fake:
                 await self._fake(repo, revision, e)
             else:
-                await self._real(repo, revision, e)
+                await self._real(repo, revision, e, cancel_ev)
             if e.get("quantize"):
-                await self._quantize(repo, revision, e)
+                await self._quantize(repo, revision, e, cancel_ev)
                 self.db.event("download.quantized", {"repo": repo, "revision": revision})
             self._set(repo, revision, "downloaded", 1.0)
             self.db.event("download.done", {"repo": repo, "revision": revision})
         except asyncio.CancelledError:
+            cancel_ev.set()
+            proc = self._procs.get(k)
+            if proc:
+                _terminate_proc(proc)
             self._set(repo, revision, "not_downloaded", 0.0, "cancelled")
             raise
         except Exception as ex:  # noqa: BLE001
+            if cancel_ev.is_set():
+                self._set(repo, revision, "not_downloaded", 0.0, "cancelled")
+                return
             log.exception("download %s failed", repo)
             self._set(repo, revision, "failed", 0.0, f"{type(ex).__name__}: {ex}")
             self.db.event("download.failed", {"repo": repo, "revision": revision, "error": str(ex)})
         finally:
-            self._tasks.pop(dl_key(repo, revision), None)
+            self._tasks.pop(k, None)
+            self._cancel_events.pop(k, None)
 
-    async def _quantize(self, repo: str, revision: str, e: dict) -> None:
+    async def _quantize(self, repo: str, revision: str, e: dict, cancel_ev: threading.Event | None = None) -> None:
+        k = dl_key(repo, revision)
         q = e.get("quantize") or {}
         pid = e.get("quantize_plugin") or (e.get("plugins") or [None])[0]
         pl = self.reg.get(pid) if pid else None
@@ -293,27 +361,68 @@ class Downloads:
             "PYTHONUNBUFFERED": "1",
         })
         prog_re = re.compile(r"MOATGATE_QUANT_PROGRESS\s+([0-9]*\.?[0-9]+)")
+        bg_done = threading.Event()
+        self._bg_events[k] = bg_done
 
         def _exec() -> tuple[int, list[str]]:
             tail: list[str] = []
-            proc = subprocess.Popen(entry, cwd=str(pl.path), env=env, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                s = line.rstrip()
-                tail.append(s)
-                if len(tail) > 40:
-                    tail.pop(0)
-                m = prog_re.search(s)
-                if m:
-                    try:
-                        val = max(0.0, min(0.99, float(m.group(1))))
-                        self._set(repo, revision, "quantizing", val)
-                    except ValueError:
-                        pass
-            return proc.wait(), tail
+            proc: subprocess.Popen | None = None
+            try:
+                if cancel_ev and cancel_ev.is_set():
+                    return -1, ["cancelled"]
+                popen_kwargs: dict = {
+                    "cwd": str(pl.path),
+                    "env": env,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "text": True,
+                    "bufsize": 1,
+                }
+                if os.name != "nt":
+                    popen_kwargs["start_new_session"] = True
+                proc = subprocess.Popen(entry, **popen_kwargs)
+                self._procs[k] = proc
+                if cancel_ev and cancel_ev.is_set():
+                    _terminate_proc(proc)
+                    return -1, ["cancelled"]
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if cancel_ev and cancel_ev.is_set():
+                        _terminate_proc(proc)
+                        break
+                    s = line.rstrip()
+                    tail.append(s)
+                    if len(tail) > 40:
+                        tail.pop(0)
+                    m = prog_re.search(s)
+                    if m:
+                        try:
+                            val = max(0.0, min(0.99, float(m.group(1))))
+                            self._set(repo, revision, "quantizing", val)
+                        except ValueError:
+                            pass
+                return proc.wait(), tail
+            finally:
+                if proc is not None:
+                    if proc.poll() is None:
+                        _terminate_proc(proc)
+                    if proc.stdout is not None:
+                        try:
+                            proc.stdout.close()
+                        except OSError:
+                            pass
+                self._procs.pop(k, None)
+                bg_done.set()
 
-        rc, tail = await asyncio.to_thread(_exec)
+        try:
+            rc, tail = await asyncio.to_thread(_exec)
+        finally:
+            if cancel_ev and cancel_ev.is_set():
+                proc = self._procs.get(k)
+                if proc:
+                    _terminate_proc(proc)
+        if cancel_ev and cancel_ev.is_set():
+            raise asyncio.CancelledError()
         if rc != 0:
             raise RuntimeError(f"local quantize exited {rc}: {' | '.join(tail[-5:])}")
 
@@ -347,34 +456,96 @@ class Downloads:
                 except OSError:
                     pass
 
-    async def _real(self, repo: str, revision: str, e: dict) -> None:
+    async def _real(self, repo: str, revision: str, e: dict, cancel_ev: threading.Event | None = None) -> None:
         """huggingface_hub snapshot at the pinned revision (resumable), progress from the bytes on disk, then a
         sha256 check of every LFS file against the hashes HF publishes (plan section 2)."""
         try:
             from huggingface_hub import HfApi, snapshot_download  # type: ignore
         except ImportError as ex:
             raise RuntimeError("huggingface_hub is not installed in this image") from ex
+        k = dl_key(repo, revision)
         token = self.token_path.read_text().strip() if self.token_set() else None
         patterns = e.get("allow_patterns")
         info = await asyncio.to_thread(HfApi().model_info, repo, revision=revision, files_metadata=True, token=token)
+        if cancel_ev and cancel_ev.is_set():
+            raise asyncio.CancelledError()
         files = [f for f in info.siblings if not patterns or any(fnmatch.fnmatch(f.rfilename, pt) for pt in patterns)]
         total = sum(f.size or 0 for f in files) or 1
-        self.db.execute("UPDATE downloads SET bytes_total=? WHERE key=?", (total, dl_key(repo, revision)))
+        self.db.execute("UPDATE downloads SET bytes_total=? WHERE key=?", (total, k))
         target = self.path(repo, revision)
         target.mkdir(parents=True, exist_ok=True)
         partial = target / ".partial"
         partial.write_text("in-progress\n", encoding="utf-8")
-        job = asyncio.create_task(asyncio.to_thread(
-            snapshot_download, repo_id=repo, revision=info.sha or revision, local_dir=str(target),
-            allow_patterns=patterns, token=token))
-        while not job.done():
-            await asyncio.sleep(1.0)
-            have = self._scan_bytes(target)
-            self._set(repo, revision, "downloading", min(0.99, have / total))
-        await job
+
+        dl_kwargs: dict = {
+            "repo_id": repo,
+            "revision": info.sha or revision,
+            "local_dir": str(target),
+            "allow_patterns": patterns,
+            "token": token,
+        }
+        if cancel_ev is not None:
+            try:
+                sig = inspect.signature(snapshot_download)
+                accepts_tqdm = "tqdm_class" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                accepts_tqdm = False
+            if accepts_tqdm:
+                try:
+                    from tqdm.auto import tqdm as _BaseTqdm  # type: ignore
+
+                    class _CancelTqdm(_BaseTqdm):
+                        def update(self, n=1):
+                            if cancel_ev.is_set():
+                                raise RuntimeError("download cancelled")
+                            return super().update(n)
+
+                    dl_kwargs["tqdm_class"] = _CancelTqdm
+                except ImportError:
+                    pass
+
+        bg_done = threading.Event()
+        self._bg_events[k] = bg_done
+
+        def _download_worker():
+            try:
+                if cancel_ev and cancel_ev.is_set():
+                    raise RuntimeError("download cancelled")
+                snapshot_download(**dl_kwargs)
+            finally:
+                bg_done.set()
+
+        job = asyncio.create_task(asyncio.to_thread(_download_worker))
+        try:
+            while not job.done():
+                await asyncio.sleep(1.0)
+                if cancel_ev and cancel_ev.is_set():
+                    raise asyncio.CancelledError()
+                have = self._scan_bytes(target)
+                self._set(repo, revision, "downloading", min(0.99, have / total))
+            await job
+        except asyncio.CancelledError:
+            if cancel_ev:
+                cancel_ev.set()
+            raise
+        if cancel_ev and cancel_ev.is_set():
+            raise asyncio.CancelledError()
         self._archive_licences(repo, revision, target)
         self._set(repo, revision, "verifying", 0.99)
-        bad = await asyncio.to_thread(self._verify, target, files)
+        verify_done = threading.Event()
+        self._bg_events[k] = verify_done
+
+        def _verify_worker():
+            try:
+                return self._verify(target, files, cancel_ev)
+            finally:
+                verify_done.set()
+
+        bad = await asyncio.to_thread(_verify_worker)
+        if cancel_ev and cancel_ev.is_set():
+            raise asyncio.CancelledError()
         if bad:
             raise RuntimeError(f"sha256 mismatch after download: {', '.join(bad[:5])}")
         partial.unlink(missing_ok=True)
@@ -396,9 +567,11 @@ class Downloads:
         return total
 
     @staticmethod
-    def _verify(target: Path, files) -> list[str]:
+    def _verify(target: Path, files, cancel_ev: threading.Event | None = None) -> list[str]:
         bad = []
         for f in files:
+            if cancel_ev and cancel_ev.is_set():
+                raise RuntimeError("verification cancelled")
             lfs = getattr(f, "lfs", None)
             want = (lfs.sha256 if hasattr(lfs, "sha256") else (lfs or {}).get("sha256")) if lfs else None
             if not want:
@@ -412,17 +585,29 @@ class Downloads:
                     except OSError:
                         pass
                 for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    if cancel_ev and cancel_ev.is_set():
+                        raise RuntimeError("verification cancelled")
                     h.update(chunk)
             if h.hexdigest() != want:
                 bad.append(f.rfilename)
         return bad
 
     def cancel(self, repo: str, revision: str) -> bool:
-        t = self._tasks.pop(dl_key(repo, revision), None)
+        k = dl_key(repo, revision)
+        active = False
+        ev = self._cancel_events.get(k)
+        if ev is not None:
+            ev.set()
+            active = True
+        proc = self._procs.get(k)
+        if proc is not None and proc.poll() is None:
+            _terminate_proc(proc)
+            active = True
+        t = self._tasks.get(k)
         if t and not t.done():
             t.cancel()
-            return True
-        return False
+            active = True
+        return active
 
     def delete(self, repo: str, revision: str, in_use: bool) -> None:
         if in_use:
@@ -431,6 +616,17 @@ class Downloads:
         t = self._tasks.get(k)
         if t and not t.done():
             raise APIError(409, "invalid_request_error", f"{repo} is currently downloading or quantizing; cancel it first")
+        proc = self._procs.get(k)
+        if proc is not None and proc.poll() is None:
+            raise APIError(409, "invalid_request_error", f"{repo} quantize process is still stopping; try again shortly")
+        bg = self._bg_events.get(k)
+        if bg is not None and not bg.is_set():
+            bg.wait(timeout=2.0)
+            if not bg.is_set():
+                raise APIError(409, "invalid_request_error",
+                               f"{repo} background download/quantize thread is still stopping; try again shortly")
+        self._bg_events.pop(k, None)
+        self._cancel_events.pop(k, None)
         p = self.path(repo, revision)
         if p.exists():
             shutil.rmtree(p)
@@ -438,5 +634,16 @@ class Downloads:
         self.db.event("download.delete", {"repo": repo, "revision": revision})
 
     async def shutdown(self) -> None:
-        for t in self._tasks.values():
-            t.cancel()
+        for ev in list(self._cancel_events.values()):
+            ev.set()
+        for proc in list(self._procs.values()):
+            _terminate_proc(proc)
+        tasks = list(self._tasks.values())
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+        self._tasks.clear()
+        self._procs.clear()
+        self._cancel_events.clear()

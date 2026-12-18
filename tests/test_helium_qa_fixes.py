@@ -471,7 +471,8 @@ def test_h21_h22_h23_auth_hardening_and_metrics(tmp_path, monkeypatch):
         # H-22: password change revokes existing sessions
         csrf = _login(c, "admin", ADMIN_PW)
         assert c.get("/api/auth/me").status_code == 200
-        assert c.post("/api/auth/password", json={"password": "new-admin-password"}, headers=csrf).status_code == 200
+        assert c.post("/api/auth/password", json={"current_password": ADMIN_PW, "password": "new-admin-password"},
+                      headers=csrf).status_code == 200
         assert c.get("/api/auth/me").status_code == 401  # old session cookie invalidated!
 
         # H-22: login brute-force lockout (3 wrong attempts -> 429)

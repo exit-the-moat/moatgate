@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 
 from fastapi import FastAPI
@@ -57,6 +58,14 @@ class Core:
         self._inventory = None
         return self.inventory()
 
+    async def inventory_async(self) -> Inventory:
+        if self._inventory is not None:
+            return self._inventory
+        return await asyncio.to_thread(self.inventory)
+
+    async def refresh_inventory_async(self) -> Inventory:
+        return await asyncio.to_thread(self.refresh_inventory)
+
     def mount(self, app: FastAPI) -> None:
         from .api import manage
         app.include_router(manage.router)
@@ -67,9 +76,10 @@ class Core:
 
     async def start(self) -> None:
         reconciled = self.downloads.reconcile()
-        log.info("moatgate started (fake=%s, %d plugin(s), %d model weight dir(s) reconciled)",
-                 self.settings.fake, len(self.registry.plugins), reconciled)
-        import asyncio
+        interrupted = self.jobs.reconcile_interrupted()
+        await self.inventory_async()
+        log.info("moatgate started (fake=%s, %d plugin(s), %d model weight dir(s) reconciled, %d interrupted job(s))",
+                 self.settings.fake, len(self.registry.plugins), reconciled, interrupted)
         asyncio.get_running_loop().run_in_executor(None, self.store.refresh)  # verify the index in the background
         await self.updater.start()
         self.telemetry.start()

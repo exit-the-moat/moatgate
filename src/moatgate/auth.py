@@ -148,13 +148,16 @@ class AuthStore:
                 self._auth_fails.pop(b, None)
                 continue
             if len(q) >= limit:
-                retry = max(1, int(window_s - (now - q[0])) + 1)
-                raise APIError(
-                    429,
-                    "rate_limit_error",
-                    "too many failed authentication attempts; try again later",
-                    retry_after=retry,
-                )
+                backoff_s = min(window_s, float(2 ** min(10, len(q) - limit + 1)))
+                elapsed = now - q[-1]
+                if elapsed < backoff_s:
+                    retry = max(1, int(backoff_s - elapsed) + 1)
+                    raise APIError(
+                        429,
+                        "rate_limit_error",
+                        "too many failed authentication attempts; try again later",
+                        retry_after=retry,
+                    )
 
     def record_auth_failure(self, *buckets: str) -> None:
         max_attempts, window_s = self._auth_limit()
@@ -256,6 +259,8 @@ class AuthStore:
             if username == "admin" and disabled:
                 raise APIError(400, "invalid_request_error", "cannot disable built-in admin account")
             self.db.execute("UPDATE users SET disabled=? WHERE username=?", (int(disabled), username))
+            if disabled:
+                self.db.execute("DELETE FROM sessions WHERE principal=?", (username,))
         r = self.db.one("SELECT username,role,email,disabled,created,last_seen FROM users WHERE username=?", (username,))
         self.db.event("user.update", {"username": username})
         return dict(r)
@@ -491,13 +496,24 @@ class AuthStore:
             return None
         if r["expires"] and r["expires"] < time.time():
             return None
+        owner = r["owner"] or "admin"
+        if owner != "admin":
+            u = self.db.one("SELECT disabled FROM users WHERE username=?", (owner,))
+            if not u or u["disabled"]:
+                return None
         self.db.execute("UPDATE api_keys SET last_used=? WHERE id=?", (time.time(), kid))
         scopes = json.loads(r["scopes"])
-        is_admin = bool(scopes.get("admin"))
+        if not isinstance(scopes, dict):
+            scopes = {}
+        is_admin = scopes.get("admin") is True
+        raw_models = scopes.get("models")
+        models = [m for m in raw_models if isinstance(m, str)] if isinstance(raw_models, list) else None
+        raw_mods = scopes.get("modalities")
+        modalities = [m for m in raw_mods if isinstance(m, str)] if isinstance(raw_mods, list) else None
         return Principal(
             kind="key", name=r["name"], key_id=kid, via="key", is_admin=is_admin,
             role="admin" if is_admin else "user",
-            models=scopes.get("models"), modalities=scopes.get("modalities"),
+            models=models, modalities=modalities,
             claude_aliases=json.loads(r["claude_aliases"]), rate_limit_rpm=r["rate_limit_rpm"], scopes=scopes)
 
     def check_rate(self, p: Principal) -> None:

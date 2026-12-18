@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 
@@ -26,9 +27,10 @@ def core(request: Request):
 async def state(request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
     ctl = c.controller
+    inv = await c.inventory_async()
     return {
         "fake": c.settings.fake,
-        "inventory": c.inventory().to_dict(),
+        "inventory": inv.to_dict(),
         "instances": [i.to_dict() for i in ctl.actual.values()],
         "current_plan": ctl.current_plan.model_dump() if ctl.current_plan else None,
         "last_plan": ctl.last_plan.model_dump() if ctl.last_plan else None,
@@ -80,7 +82,7 @@ async def state_me(request: Request, p: Principal = Depends(get_principal)):
 
 @router.get("/inventory")
 async def inventory(request: Request, p: Principal = Depends(require_admin)):
-    return core(request).inventory().to_dict()
+    return (await core(request).inventory_async()).to_dict()
 
 
 class InventoryOverride(BaseModel):
@@ -91,22 +93,67 @@ class InventoryOverride(BaseModel):
 @router.put("/inventory/override")
 async def set_override(body: InventoryOverride, request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
+    inv = await c.inventory_async()
+    valid_cards = {card.index for card in inv.cards}
+    patch = body.model_dump(exclude_unset=True)
+    if "links" in patch and patch["links"] is not None:
+        cleaned_links: list[list[int]] = []
+        for pair in patch["links"]:
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or isinstance(pair[0], bool)
+                or isinstance(pair[1], bool)
+                or not isinstance(pair[0], int)
+                or not isinstance(pair[1], int)
+            ):
+                raise APIError(400, "invalid_request_error",
+                               "each link in 'links' must be a 2-element list of card indices [a, b]", param="links")
+            a, b = pair[0], pair[1]
+            if a == b:
+                raise APIError(400, "invalid_request_error",
+                               f"link [{a}, {b}] must connect two distinct cards", param="links")
+            if valid_cards and (a not in valid_cards or b not in valid_cards):
+                raise APIError(400, "invalid_request_error",
+                               f"link [{a}, {b}] references unknown card(s); valid cards: {sorted(valid_cards)}",
+                               param="links")
+            cleaned_links.append([a, b])
+        patch["links"] = cleaned_links
+    if "disabled" in patch and patch["disabled"] is not None:
+        cleaned_dis: list[int] = []
+        for cid in patch["disabled"]:
+            if isinstance(cid, bool) or not isinstance(cid, int):
+                raise APIError(400, "invalid_request_error",
+                               "disabled must contain integer card indices", param="disabled")
+            if valid_cards and cid not in valid_cards:
+                raise APIError(400, "invalid_request_error",
+                               f"disabled card {cid} does not exist; valid cards: {sorted(valid_cards)}",
+                               param="disabled")
+            if cid not in cleaned_dis:
+                cleaned_dis.append(cid)
+        patch["disabled"] = cleaned_dis
+
     existing_raw = c.db.get_meta("inventory_override")
-    existing = json.loads(existing_raw) if existing_raw else {}
+    try:
+        existing = json.loads(existing_raw) if existing_raw else {}
+        if not isinstance(existing, dict):
+            existing = {}
+    except ValueError:
+        existing = {}
     o = dict(existing)
-    for k, v in body.model_dump(exclude_unset=True).items():
+    for k, v in patch.items():
         if v is not None:
             o[k] = v
     c.db.set_meta("inventory_override", json.dumps(o))
     c.db.event("inventory.override", o, p.name)
-    return c.refresh_inventory().to_dict()
+    return (await c.refresh_inventory_async()).to_dict()
 
 
 @router.delete("/inventory/override")
 async def clear_override(request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
     c.db.execute("DELETE FROM meta WHERE key='inventory_override'")
-    return c.refresh_inventory().to_dict()
+    return (await c.refresh_inventory_async()).to_dict()
 
 
 # ---------------------------------------------------------------- plugins (installed / local)
@@ -277,7 +324,7 @@ class ResetBody(BaseModel):
 async def reset_cards(body: ResetBody, request: Request, p: Principal = Depends(require_admin)):
     """Admin reset with the same safety rules: the whole linked group, never while a workload runs on it."""
     c = core(request)
-    inv = c.inventory()
+    inv = await c.inventory_async()
     group = sorted({g for x in body.cards for g in inv.reset_group(x)})
     busy = [k for k, i in c.controller.actual.items() if set(i.cards) & set(group)]
     if busy or c.controller.busy:
@@ -405,9 +452,10 @@ async def telemetry(request: Request, p: Principal = Depends(require_admin)):
     """Telemetry snapshot: card state/hwmon sensors (no invented fake numbers), host stats, and runner metrics."""
     from ..control.inventory import _read_hwmon_sensors, match_hwmon_to_cards
     c = core(request)
-    inv = c.inventory()
+    inv = await c.inventory_async()
     now = time.time()
-    hwmon_map = {} if c.settings.fake else match_hwmon_to_cards([card.index for card in inv.cards], _read_hwmon_sensors())
+    hwmon_raw = [] if c.settings.fake else await asyncio.to_thread(_read_hwmon_sensors)
+    hwmon_map = {} if c.settings.fake else match_hwmon_to_cards([card.index for card in inv.cards], hwmon_raw)
     cards = []
     for card in inv.cards:
         busy = any(card.index in i.cards for i in c.controller.actual.values())
@@ -440,7 +488,8 @@ async def telemetry(request: Request, p: Principal = Depends(require_admin)):
 @router.get("/plans/suggested")
 async def plans_suggested(request: Request, reserve_free: int = 0, p: Principal = Depends(require_admin)):
     c = core(request)
-    return {"data": suggested_presets(c.registry, c.inventory(), c.downloads.weights_ready,
+    inv = await c.inventory_async()
+    return {"data": suggested_presets(c.registry, inv, c.downloads.weights_ready,
                                        reserve_free=max(0, reserve_free))}
 
 
@@ -455,7 +504,7 @@ async def cards_diagnose(request: Request, body: DiagnoseBody | None = None,
     c = core(request)
     c.telemetry.pause(20)
     try:
-        return diagnose_cards(c, reset_probe=bool(body and body.reset_probe))
+        return await asyncio.to_thread(diagnose_cards, c, reset_probe=bool(body and body.reset_probe))
     finally:
         c.telemetry.resume()
 
@@ -480,7 +529,7 @@ async def telemetry_resume(request: Request, p: Principal = Depends(require_admi
 @router.get("/host/health")
 async def get_host_health(request: Request, p: Principal = Depends(require_admin)):
     from ..control.telemetry import host_health
-    return host_health(core(request))
+    return await asyncio.to_thread(host_health, core(request))
 
 
 # ---------------------------------------------------------------- storage

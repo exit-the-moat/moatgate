@@ -16,14 +16,95 @@ export default function Switching({ id }: { id?: string }) {
 
   useEffect(() => {
     if (!id) return;
-    // EventSource sends the session cookie (same origin); the server pushes a snapshot per change.
-    const es = new EventSource(`/api/switches/${id}/events`);
-    es.addEventListener("switch", (e) => setSw(JSON.parse((e as MessageEvent).data)));
-    es.onerror = () => {
-      es.close();
-      api<SwitchInfo>(`/api/switches/${id}`).then(setSw).catch((x) => setErr(x.message));
+    let closed = false;
+    let es: EventSource | null = null;
+    let reconnectTimer: number | null = null;
+    let pollTimer: number | null = null;
+    let attempt = 0;
+
+    const clearTimers = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (pollTimer !== null) {
+        window.clearInterval(pollTimer);
+        pollTimer = null;
+      }
     };
-    return () => es.close();
+
+    const startPolling = () => {
+      if (pollTimer !== null || closed) return;
+      pollTimer = window.setInterval(() => {
+        if (closed) return;
+        api<SwitchInfo>(`/api/switches/${id}`)
+          .then((snap) => {
+            if (closed) return;
+            setSw(snap);
+            setErr(null);
+            if (snap.state !== "running") {
+              clearTimers();
+              es?.close();
+            }
+          })
+          .catch(() => {
+            // keep polling until SSE reconnects or user navigates away
+          });
+      }, 2000);
+    };
+
+    const connect = () => {
+      if (closed) return;
+      // EventSource sends the session cookie (same origin); the server pushes a snapshot per change.
+      es = new EventSource(`/api/switches/${id}/events`);
+      es.addEventListener("switch", (e) => {
+        if (closed) return;
+        const snap: SwitchInfo = JSON.parse((e as MessageEvent).data);
+        attempt = 0;
+        setErr(null);
+        setSw(snap);
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
+        if (snap.state !== "running") {
+          clearTimers();
+          es?.close();
+        }
+      });
+      es.onerror = () => {
+        es?.close();
+        es = null;
+        if (closed) return;
+        api<SwitchInfo>(`/api/switches/${id}`)
+          .then((snap) => {
+            if (closed) return;
+            setSw(snap);
+            setErr(null);
+            if (snap.state === "running") {
+              startPolling();
+              const delay = Math.min(5000, Math.round(1500 * Math.pow(1.5, attempt++)));
+              reconnectTimer = window.setTimeout(connect, delay);
+            } else {
+              clearTimers();
+            }
+          })
+          .catch((x) => {
+            if (closed) return;
+            startPolling();
+            const delay = Math.min(5000, Math.round(1500 * Math.pow(1.5, attempt++)));
+            reconnectTimer = window.setTimeout(connect, delay);
+            setErr((prev) => prev ?? (x as Error).message);
+          });
+      };
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      clearTimers();
+      es?.close();
+    };
   }, [id]);
 
   useEffect(() => {

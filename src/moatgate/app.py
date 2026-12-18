@@ -67,7 +67,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not settings.metrics_public:
             await require_admin(request)
         core = app.state.core
-        inv = core.inventory()
+        inv = await core.inventory_async()
         lines = [
             "# HELP moatgate_cards_total Number of cards in inventory",
             "# TYPE moatgate_cards_total gauge",

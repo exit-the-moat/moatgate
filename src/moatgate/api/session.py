@@ -3,15 +3,74 @@
 from __future__ import annotations
 
 import hashlib
-from typing import Any
+import ipaddress
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 
 from ..auth import SESSION_COOKIE, SESSION_TTL_S, Principal, get_principal, require_admin
 from ..errors import APIError
 
 router = APIRouter(prefix="/api")
+
+ModalityLiteral = Literal["chat", "tts", "stt", "image", "video", "music", "embed", "rerank", "classify", "other"]
+
+
+def _is_trusted_proxy(host: str | None, spec: str) -> bool:
+    if not host or not spec:
+        return False
+    tokens = [t.strip() for t in spec.split(",") if t.strip()]
+    if "*" in tokens:
+        return True
+    try:
+        addr = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return host.strip() in tokens
+    for tok in tokens:
+        try:
+            if "/" in tok:
+                if addr in ipaddress.ip_network(tok, strict=False):
+                    return True
+            elif addr == ipaddress.ip_address(tok):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _client_ip(request: Request) -> str:
+    direct = request.client.host if request.client else "unknown"
+    settings = getattr(request.app.state, "settings", None)
+    trusted = getattr(settings, "trusted_proxies", "127.0.0.1") if settings else "127.0.0.1"
+    if _is_trusted_proxy(direct, trusted):
+        xff = request.headers.get("x-forwarded-for", "")
+        if xff:
+            parts = [p.strip() for p in xff.split(",") if p.strip()]
+            for hop in reversed(parts):
+                if not _is_trusted_proxy(hop, trusted):
+                    return hop
+            if parts:
+                return parts[0]
+    return direct
+
+
+def _cookie_secure(request: Request) -> bool:
+    settings = getattr(request.app.state, "settings", None)
+    mode = (getattr(settings, "cookie_secure", "auto") if settings else "auto").strip().lower()
+    if mode in ("1", "true", "yes", "on"):
+        return True
+    if mode in ("0", "false", "no", "off"):
+        return False
+    if request.url.scheme == "https":
+        return True
+    direct = request.client.host if request.client else None
+    trusted = getattr(settings, "trusted_proxies", "127.0.0.1") if settings else "127.0.0.1"
+    if _is_trusted_proxy(direct, trusted):
+        proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+        if proto == "https":
+            return True
+    return False
 
 
 class LoginBody(BaseModel):
@@ -23,7 +82,7 @@ class LoginBody(BaseModel):
 @router.post("/auth/login")
 async def login(body: LoginBody, request: Request, response: Response):
     store = request.app.state.auth
-    client_ip = request.client.host if request.client else "unknown"
+    client_ip = _client_ip(request)
     uname_key = body.username if len(body.username) <= 64 else hashlib.sha256(body.username.encode("utf-8")).hexdigest()
     ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
     ip_bucket = f"login:ip_all:{client_ip}"
@@ -50,7 +109,7 @@ async def login(body: LoginBody, request: Request, response: Response):
     store.clear_auth_failures(ip_user_bucket)
     tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
-                        secure=request.url.scheme == "https", path="/")
+                        secure=_cookie_secure(request), path="/")
     request.app.state.db.event("auth.login", {"role": role, "totp": st["enabled"]}, body.username)
     return {"ok": True, "username": body.username, "role": role, "totp_enabled": st["enabled"],
             "csrf_header": "x-moatgate-csrf"}
@@ -139,7 +198,7 @@ def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin
     if not core:
         return
     scopes = scopes or {}
-    is_shared_scope = target_owner != "admin" or not scopes.get("admin")
+    is_shared_scope = target_owner != "admin" or scopes.get("admin") is not True
     if not is_shared_scope:
         return
     import fnmatch
@@ -173,21 +232,35 @@ def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin
 
 
 class PasswordBody(BaseModel):
+    current_password: str = Field(min_length=1)
     password: str = Field(min_length=8)
 
 
 @router.post("/auth/password")
-async def change_password(body: PasswordBody, request: Request, p: Principal = Depends(require_admin)):
-    request.app.state.auth.set_password(body.password)
-    request.app.state.db.event("auth.password_changed", {}, p.name)
+async def change_password(body: PasswordBody, request: Request, p: Principal = Depends(get_principal)):
+    if p.via != "session":
+        raise APIError(403, "permission_error", "password change requires a user session (API keys cannot change passwords)")
+    store = request.app.state.auth
+    if not store.check_password(body.current_password, username=p.name):
+        raise APIError(401, "authentication_error", "current password is incorrect")
+    store.set_password(body.password, username=p.name)
+    request.app.state.db.event("auth.password_changed", {"username": p.name}, p.name)
     return {"ok": True}
+
+
+class Scopes(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    admin: StrictBool = False
+    models: list[StrictStr] | None = None
+    modalities: list[ModalityLiteral] | None = None
+    model_extensions: StrictBool | None = None
 
 
 class KeyBody(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     owner: str = "admin"
     # scopes: {"admin": bool, "models": [fnmatch patterns] | null, "modalities": [..] | null}
-    scopes: dict[str, Any] = Field(default_factory=dict)
+    scopes: Scopes = Field(default_factory=Scopes)
     # claude-* aliases: off by default (plan decision 14); {"enabled": bool, "map": {"claude-*": "qwen38"}}
     claude_aliases: dict[str, Any] = Field(default_factory=lambda: {"enabled": False, "map": {}})
     rate_limit_rpm: int | None = Field(default=None, ge=1)
@@ -196,7 +269,7 @@ class KeyBody(BaseModel):
 
 class KeyPatch(BaseModel):
     name: str | None = Field(default=None, min_length=1, max_length=80)
-    scopes: dict[str, Any] | None = None
+    scopes: Scopes | None = None
     claude_aliases: dict[str, Any] | None = None
     rate_limit_rpm: int | None = Field(default=None, ge=1)
     expires: float | None = None
@@ -209,8 +282,9 @@ async def list_keys(request: Request, p: Principal = Depends(require_admin)):
 
 @router.post("/keys", status_code=201)
 async def create_key(body: KeyBody, request: Request, p: Principal = Depends(require_admin)):
-    _check_hosted_service_guardrail(request, body.owner, body.scopes)
-    key, info = request.app.state.auth.create_key(body.name, body.owner, body.scopes, body.claude_aliases,
+    scopes_dict = body.scopes.model_dump(exclude_unset=True)
+    _check_hosted_service_guardrail(request, body.owner, scopes_dict)
+    key, info = request.app.state.auth.create_key(body.name, body.owner, scopes_dict, body.claude_aliases,
                                                    body.rate_limit_rpm, body.expires)
     return {"key": key, "shown_once": True, **info}
 
@@ -224,6 +298,7 @@ async def patch_key(kid: str, body: KeyPatch, request: Request, p: Principal = D
         raise APIError(404, "not_found_error", f"key '{kid}' not found")
     patch_data = body.model_dump(exclude_unset=True)
     if "scopes" in patch_data and patch_data["scopes"] is not None:
+        patch_data["scopes"] = body.scopes.model_dump(exclude_unset=True) if body.scopes is not None else {}
         _check_hosted_service_guardrail(request, existing["owner"], patch_data["scopes"])
     try:
         return store.update_key(kid, **patch_data)
