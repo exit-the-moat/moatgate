@@ -121,7 +121,8 @@ def test_s01_helper_symlink_hardening_and_modes(tmp_path):
         assert not (data / "control" / "previous-image").exists()
         assert not (data / "control" / "update-request.processing").exists()
 
-        # Symlink target trap test (POSIX or Windows with symlink privilege)
+        # Symlink target trap test (POSIX or Windows with symlink privilege):
+        # S3-02(b): helper logs SECURITY WARNING, unlinks symlink, atomically replaces with regular JSON, and keeps victim intact.
         outside = tmp_path / "victim.txt"
         outside.write_text("KEEP_INTACT", encoding="utf-8")
         sym_res = data / "control" / "update-result"
@@ -137,7 +138,10 @@ def test_s01_helper_symlink_hardening_and_modes(tmp_path):
             text=True,
             timeout=60,
         )
-        assert run2.returncode != 0
+        assert run2.returncode == 0, run2.stderr
+        assert "SECURITY WARNING" in run2.stderr
+        assert not sym_res.is_symlink() and sym_res.is_file()
+        assert json.loads(sym_res.read_text(encoding="utf-8"))["status"] == "updated"
         assert outside.read_text(encoding="utf-8") == "KEEP_INTACT"
 
 
@@ -764,16 +768,20 @@ def test_s2_01_helper_heartbeat_modes_and_systemd_timer(tmp_path, monkeypatch):
     assert "moatgate-helper-heartbeat.service" in install_txt
     assert "moatgate-helper-heartbeat.timer" in install_txt
 
-    # Updater.helper() must allow mode='oneshot' even if heartbeat > 60s old, while still rejecting stale loop/fake/legacy
+    # Updater.helper() allows mode='oneshot' up to 150s (5x the 30s heartbeat timer) while rejecting
+    # stale oneshot (> 150s) and stale loop/fake/legacy (> 60s).
     monkeypatch.setenv("MOATGATE_FAKE_HELPER", "0")
     s = _make_settings(tmp_path)
     app = create_app(s)
     upd = app.state.core.updater
     hf = s.control_dir / "helper.json"
 
-    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 3600.0}))
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 90.0}))
     got_oneshot = upd.helper()
     assert got_oneshot is not None and got_oneshot["mode"] == "oneshot"
+
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 200.0}))
+    assert upd.helper() is None
 
     for stale_mode in ("loop", "fake", None):
         payload = {"engine": "podman", "version": "1", "heartbeat": time.time() - 120.0}
@@ -1046,3 +1054,235 @@ def test_s2_06_change_password_throttles_current_password_bruteforce(tmp_path, m
             json={"current_password": "wrong-pw", "password": "eve-password-3"},
             headers=csrf_eve2,
         ).status_code == 401
+
+
+# ---- S3-01: Oneshot helper heartbeat enforces env-overridable max age (default 150s) ----
+def test_s3_01_oneshot_helper_max_age_and_env_override(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOATGATE_FAKE_HELPER", "0")
+    monkeypatch.delenv("MOATGATE_HELPER_ONESHOT_MAX_AGE_S", raising=False)
+    monkeypatch.delenv("MOATGATE_HELPER_MAX_AGE_S", raising=False)
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    upd = app.state.core.updater
+    hf = s.control_dir / "helper.json"
+
+    # Within default 150s window (e.g. 100s old) -> accepted for oneshot, rejected for loop/fake/legacy
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 100.0}))
+    assert upd.helper() is not None and upd.helper()["mode"] == "oneshot"
+
+    # Beyond default 150s window (e.g. 160s old) -> rejected for oneshot, and /api/updates/apply refuses with 409
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 160.0}))
+    assert upd.helper() is None
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/store/refresh", headers=adm).status_code == 200
+        assert c.post("/api/updates/apply", json={"version": "0.2.0"}, headers=adm).status_code == 409
+
+    # Env override MOATGATE_HELPER_ONESHOT_MAX_AGE_S raises oneshot window without relaxing loop/fake/legacy
+    monkeypatch.setenv("MOATGATE_HELPER_ONESHOT_MAX_AGE_S", "300")
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 200.0}))
+    assert upd.helper() is not None
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 350.0}))
+    assert upd.helper() is None
+
+    for cont_mode in ("loop", "fake", None):
+        payload = {"engine": "podman", "version": "1", "heartbeat": time.time() - 90.0}
+        if cont_mode is not None:
+            payload["mode"] = cont_mode
+        hf.write_text(json.dumps(payload))
+        assert upd.helper() is None
+
+
+# ---- S3-02: Helper survives malformed update-request JSON and unlinks symlink targets ----
+def test_s3_02_helper_survives_malformed_json_and_unlinks_symlink_targets(tmp_path):
+    helper_p = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
+    helper_txt = helper_p.read_text(encoding="utf-8")
+    assert b"\r" not in helper_p.read_bytes()
+    assert "if ! handle; then" in helper_txt
+    assert "unlink_if_symlink" in helper_txt
+    assert "refusing symlink target" not in helper_txt
+
+    bash = _find_bash()
+    if not bash:
+        return
+
+    # (a-1) --once mode with malformed JSON & non-object JSON: removes corrupt file, refreshes heartbeat, exits 0
+    for bad_body in ("{not-valid-json", "[1, 2, 3]"):
+        data1 = tmp_path / ("bad_" + str(abs(hash(bad_body))))
+        (data1 / "control").mkdir(parents=True)
+        req_f = data1 / "control" / "update-request"
+        req_f.write_text(bad_body, encoding="utf-8")
+        r = subprocess.run(
+            [bash, helper_p.as_posix(), "--engine", "fake", "--data", data1.as_posix(), "--once"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert r.returncode == 0, r.stderr
+        assert "handle failed" in r.stderr
+        assert not req_f.exists()
+        hb = json.loads((data1 / "control" / "helper.json").read_text(encoding="utf-8"))
+        assert hb["mode"] == "oneshot" and isinstance(hb["heartbeat"], (int, float))
+
+    # (a-2) Loop mode survives malformed update-request JSON, keeps heartbeating, and handles next valid request
+    data2 = tmp_path / "loop_survive"
+    (data2 / "control").mkdir(parents=True)
+    (data2 / "db").mkdir()
+    backup = data2 / "backups" / "20261218-000002"
+    backup.mkdir(parents=True)
+    sqlite3.connect(backup / "moatgate.sqlite").close()
+    env = dict(os.environ, MOATGATE_HELPER_HEARTBEAT_S="1", MOATGATE_HELPER_POLL_S="1")
+    proc = subprocess.Popen(
+        [bash, helper_p.as_posix(), "--engine", "fake", "--data", data2.as_posix()],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+    )
+    try:
+        hf2 = data2 / "control" / "helper.json"
+        for _ in range(80):
+            if hf2.is_file():
+                break
+            time.sleep(0.1)
+        assert hf2.is_file()
+
+        # Drop corrupt JSON into update-request
+        req2 = data2 / "control" / "update-request"
+        req2.write_text("{corrupt json!!!", encoding="utf-8")
+        for _ in range(80):
+            if not req2.exists():
+                break
+            time.sleep(0.1)
+        assert not req2.exists(), "loop helper did not consume/remove malformed update-request"
+        assert proc.poll() is None, "loop helper died on malformed update-request JSON"
+
+        # Now drop a valid request and verify the still-alive loop helper processes it cleanly
+        valid_req = {
+            "id": "s3-02-ok",
+            "action": "update",
+            "version": "0.2.0",
+            "digest": "sha256:" + "c" * 64,
+            "backup": backup.as_posix(),
+        }
+        req2.write_text(json.dumps(valid_req), encoding="utf-8")
+        res2 = data2 / "control" / "update-result"
+        for _ in range(100):
+            if res2.is_file():
+                try:
+                    d = json.loads(res2.read_text(encoding="utf-8"))
+                    if d.get("id") == "s3-02-ok" and d.get("status") == "updated":
+                        break
+                except ValueError:
+                    pass
+            time.sleep(0.1)
+        assert proc.poll() is None
+        assert json.loads(res2.read_text(encoding="utf-8"))["status"] == "updated"
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+    # (b) Symlinked helper.json AND update-result are warned, unlinked, and replaced without touching targets
+    data3 = tmp_path / "sym_targets"
+    (data3 / "control").mkdir(parents=True)
+    (data3 / "db").mkdir()
+    backup3 = data3 / "backups" / "20261218-000003"
+    backup3.mkdir(parents=True)
+    sqlite3.connect(backup3 / "moatgate.sqlite").close()
+    v_hb = tmp_path / "victim_hb.txt"
+    v_res = tmp_path / "victim_res.txt"
+    v_hb.write_text("KEEP_HB", encoding="utf-8")
+    v_res.write_text("KEEP_RES", encoding="utf-8")
+    hb_link = data3 / "control" / "helper.json"
+    res_link = data3 / "control" / "update-result"
+    try:
+        os.symlink(v_hb, hb_link)
+        os.symlink(v_res, res_link)
+    except OSError:
+        return  # Windows without developer-mode symlink privilege
+    req3 = {
+        "id": "s3-02-sym",
+        "action": "update",
+        "version": "0.2.0",
+        "digest": "sha256:" + "d" * 64,
+        "backup": backup3.as_posix(),
+    }
+    (data3 / "control" / "update-request").write_text(json.dumps(req3), encoding="utf-8")
+    r3 = subprocess.run(
+        [bash, helper_p.as_posix(), "--engine", "fake", "--data", data3.as_posix(), "--once"],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert r3.returncode == 0, r3.stderr
+    assert "SECURITY WARNING" in r3.stderr
+    assert not hb_link.is_symlink() and hb_link.is_file()
+    assert not res_link.is_symlink() and res_link.is_file()
+    assert json.loads(res_link.read_text(encoding="utf-8"))["status"] == "updated"
+    assert json.loads(hb_link.read_text(encoding="utf-8"))["mode"] == "oneshot"
+    assert v_hb.read_text(encoding="utf-8") == "KEEP_HB"
+    assert v_res.read_text(encoding="utf-8") == "KEEP_RES"
+
+
+# ---- S3 minor: No spurious XFF warning when uvicorn ProxyHeadersMiddleware already honored XFF/XFP ----
+def test_s3_minor_uvicorn_proxy_headers_no_spurious_xff_warning(tmp_path, caplog):
+    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
+
+    s = _make_settings(tmp_path, trusted_proxies="127.0.0.1,::1,172.16.0.0/12")
+    raw_app = create_app(s)
+    wrapped_app = ProxyHeadersMiddleware(raw_app, trusted_hosts=s.trusted_proxies)
+    caplog.set_level("WARNING", logger="moatgate.session")
+
+    # Trusted proxy 172.17.0.1 -> uvicorn rewrites client.host to 203.0.113.77 and scheme to https
+    with TestClient(wrapped_app, client=("172.17.0.1", 52000)) as proxy_c:
+        r1 = proxy_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.77", "X-Forwarded-Proto": "https"},
+        )
+        assert r1.status_code == 200
+        assert "Secure" in r1.headers.get("set-cookie", "")
+
+        # Multi-hop XFF where proxy appends real client IP -> uvicorn picks 203.0.113.88
+        r2 = proxy_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "198.51.100.1, 203.0.113.88", "X-Forwarded-Proto": "https"},
+        )
+        assert r2.status_code == 200
+        assert "Secure" in r2.headers.get("set-cookie", "")
+
+        # Plain HTTP proxy -> uvicorn rewrites client.host and keeps scheme http
+        r3 = proxy_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.77", "X-Forwarded-Proto": "http"},
+        )
+        assert r3.status_code == 200
+        assert "Secure" not in r3.headers.get("set-cookie", "")
+
+    assert not [rec for rec in caplog.records if "MOATGATE_TRUSTED_PROXIES" in rec.getMessage()]
+
+    # Genuine untrusted peer spoofing XFF/XFP STILL emits the one-time warning
+    with TestClient(wrapped_app, client=("198.51.100.9", 52001)) as untrusted_c:
+        r4 = untrusted_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.77", "X-Forwarded-Proto": "https"},
+        )
+        assert r4.status_code == 200
+        assert "Secure" not in r4.headers.get("set-cookie", "")
+
+    xff_warnings = [rec for rec in caplog.records if "MOATGATE_TRUSTED_PROXIES" in rec.getMessage()]
+    assert len(xff_warnings) == 1
+    assert "198.51.100.9" in xff_warnings[0].getMessage()
+
+    # Direct client spoofing its OWN IP in XFF alongside X-Forwarded-Proto: https over HTTP STILL warns
+    caplog.clear()
+    raw_app2 = create_app(_make_settings(tmp_path / "p2", trusted_proxies="127.0.0.1"))
+    wrapped_app2 = ProxyHeadersMiddleware(raw_app2, trusted_hosts="127.0.0.1")
+    with TestClient(wrapped_app2, client=("203.0.113.77", 52002)) as spoof_c:
+        r5 = spoof_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.77", "X-Forwarded-Proto": "https"},
+        )
+        assert r5.status_code == 200
+        assert "Secure" not in r5.headers.get("set-cookie", "")
+    assert len([rec for rec in caplog.records if "MOATGATE_TRUSTED_PROXIES" in rec.getMessage()]) == 1

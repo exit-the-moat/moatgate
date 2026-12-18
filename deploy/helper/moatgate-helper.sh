@@ -56,7 +56,22 @@ else
   trap 'rm -rf "$STAGE_DIR"' EXIT
 fi
 
-json_get() { "$PY" -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get(sys.argv[2]) or "")' "$1" "$2"; }
+json_get() {
+  "$PY" - "$1" "$2" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+except (OSError, ValueError) as exc:
+    sys.stderr.write(f"moatgate-helper: invalid JSON in {sys.argv[1]}: {exc}\n")
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.stderr.write(f"moatgate-helper: expected JSON object in {sys.argv[1]}\n")
+    sys.exit(1)
+val = d.get(sys.argv[2])
+print("" if val is None else val)
+PYEOF
+}
 
 write_json() {  # write_json <file> key=value ...  (values are strings; "log_tail" is read from $LOG_TAIL_FILE)
   local out="$1"; shift
@@ -69,8 +84,16 @@ if os.path.islink(ctl_dir):
     raise SystemExit(f"refusing symlink control dir: {ctl_dir}")
 ctl_real = os.path.realpath(ctl_dir)
 target = os.path.join(ctl_real, filename)
-if os.path.islink(target):
-    raise SystemExit(f"refusing symlink target: {target}")
+
+def unlink_if_symlink(path):
+    if os.path.islink(path):
+        sys.stderr.write(f"SECURITY WARNING: unlinking symlink target before atomic replace: {path}\n")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+unlink_if_symlink(target)
 d = dict(p.split("=", 1) for p in pairs)
 d["finished"] = time.time()
 lt = os.environ.get("LOG_TAIL_FILE")
@@ -86,8 +109,7 @@ try:
         os.chmod(staged, 0o644)
     except OSError:
         pass
-    if os.path.islink(target):
-        raise SystemExit(f"refusing symlink target: {target}")
+    unlink_if_symlink(target)
     try:
         os.replace(staged, target)
         staged = None
@@ -104,8 +126,7 @@ try:
                 os.chmod(ctl_tmp, 0o644)
             except OSError:
                 pass
-            if os.path.islink(target):
-                raise SystemExit(f"refusing symlink target: {target}")
+            unlink_if_symlink(target)
             os.replace(ctl_tmp, target)
             ctl_tmp = None
         finally:
@@ -131,8 +152,16 @@ if os.path.islink(ctl_dir):
     raise SystemExit(f"refusing symlink control dir: {ctl_dir}")
 ctl_real = os.path.realpath(ctl_dir)
 target = os.path.join(ctl_real, "helper.json")
-if os.path.islink(target):
-    raise SystemExit(f"refusing symlink target: {target}")
+
+def unlink_if_symlink(path):
+    if os.path.islink(path):
+        sys.stderr.write(f"SECURITY WARNING: unlinking symlink target before atomic replace: {path}\n")
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+
+unlink_if_symlink(target)
 payload = json.dumps({"engine": engine, "version": ver, "mode": mode, "heartbeat": time.time()}).encode("utf-8")
 fd, staged = tempfile.mkstemp(prefix="helper.json.", dir=stage_dir)
 try:
@@ -142,8 +171,7 @@ try:
         os.chmod(staged, 0o644)
     except OSError:
         pass
-    if os.path.islink(target):
-        raise SystemExit(f"refusing symlink target: {target}")
+    unlink_if_symlink(target)
     try:
         os.replace(staged, target)
         staged = None
@@ -160,8 +188,7 @@ try:
                 os.chmod(ctl_tmp, 0o644)
             except OSError:
                 pass
-            if os.path.islink(target):
-                raise SystemExit(f"refusing symlink target: {target}")
+            unlink_if_symlink(target)
             os.replace(ctl_tmp, target)
             ctl_tmp = None
         finally:
@@ -275,7 +302,7 @@ handle() {
     return 0
   fi
   req_staged="$STAGE_DIR/update-request.processing"
-  "$PY" - "$REQ" "$req_staged" <<'PYEOF'
+  if ! "$PY" - "$REQ" "$req_staged" <<'PYEOF'
 import os, sys
 src, dst = sys.argv[1], sys.argv[2]
 if os.path.islink(src):
@@ -287,14 +314,39 @@ with os.fdopen(fd, "rb") as rf:
 with open(dst, "wb") as wf:
     wf.write(data)
 PYEOF
+  then
+    rm -f "$REQ" "$req_staged"
+    return 1
+  fi
   rm -f "$REQ"
-  # Clear any previous non-symlink update-result as host helper (root) so the container
+  if ! "$PY" - "$req_staged" <<'PYEOF'
+import json, sys
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as f:
+        d = json.load(f)
+except (OSError, ValueError) as exc:
+    sys.stderr.write(f"moatgate-helper: malformed update-request JSON: {exc}\n")
+    sys.exit(1)
+if not isinstance(d, dict):
+    sys.stderr.write("moatgate-helper: malformed update-request: expected JSON object\n")
+    sys.exit(1)
+PYEOF
+  then
+    rm -f "$req_staged"
+    return 1
+  fi
+  # Clear any previous update-result as host helper (root) so the container
   # never needs to unlink root-owned files inside sticky 1775 $DATA/control.
-  if [ -f "$RES" ] && [ ! -L "$RES" ]; then
+  if [ -L "$RES" ]; then
+    echo "SECURITY WARNING: unlinking symlinked update-result: $RES" >&2
+    rm -f "$RES"
+  elif [ -f "$RES" ]; then
     rm -f "$RES"
   fi
-  id="$(json_get "$req_staged" id)"; action="$(json_get "$req_staged" action)"; version="$(json_get "$req_staged" version)"
-  digest="$(json_get "$req_staged" digest)"; backup="$(json_get "$req_staged" backup)"
+  if ! id="$(json_get "$req_staged" id)" || ! action="$(json_get "$req_staged" action)" || ! version="$(json_get "$req_staged" version)" || ! digest="$(json_get "$req_staged" digest)" || ! backup="$(json_get "$req_staged" backup)"; then
+    rm -f "$req_staged"
+    return 1
+  fi
   if ! msg="$(verify_digest "$version" "$digest" 2>&1)"; then
     rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="$msg"; return; fi
   if [ -z "$backup" ] || [ -L "$backup" ] || [ -L "$backup/moatgate.sqlite" ]; then
@@ -312,7 +364,8 @@ PYEOF
     "$backups_root"/*) ;;
     *) rm -f "$req_staged"; write_json "$RES" id="$id" status=refused version="$version" detail="backup db path outside $backups_root"; return;;
   esac
-  prev="$(current_image)"
+  if ! prev="$(current_image)" || [ -z "$prev" ]; then
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=failed version="$version" detail="could not determine current image"; return 1; fi
   if [ ! -L "$STATE_DIR/previous-image" ]; then
     printf '%s\n' "$prev" > "$STATE_DIR/previous-image"
   fi
@@ -320,7 +373,8 @@ PYEOF
   [ "$ENGINE" = fake ] && img="fake/moatgate@$digest"
   if ! pull "$img" >/dev/null 2>&1; then
     rm -f "$req_staged"; write_json "$RES" id="$id" status=failed version="$version" detail="pull failed; nothing changed"; return; fi
-  set_image "$img"
+  if ! set_image "$img"; then
+    rm -f "$req_staged"; write_json "$RES" id="$id" status=failed version="$version" detail="failed to update image config"; return 1; fi
   # The result is written before the restart: the new container reads it at start.
   write_json "$RES" id="$id" status=switching version="$version" detail="restarting on $img"
   if restart && { [ "$ENGINE" = fake ] || health_ok "$version"; }; then
@@ -360,7 +414,9 @@ if [ "$ONCE" = 1 ]; then
     exit 0
   fi
   if [ -f "$REQ" ]; then
-    handle
+    if ! handle; then
+      echo "moatgate-helper: handle failed" >&2
+    fi
   fi
   heartbeat
   exit 0
@@ -371,7 +427,9 @@ while true; do  # without systemd: poll
     echo "SECURITY WARNING: refusing and unlinking symlinked update-request: $REQ" >&2
     rm -f "$REQ"
   elif [ -f "$REQ" ]; then
-    handle
+    if ! handle; then
+      echo "moatgate-helper: handle failed" >&2
+    fi
     heartbeat
     last_hb="$(date +%s)"
   fi

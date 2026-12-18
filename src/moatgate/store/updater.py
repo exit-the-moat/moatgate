@@ -32,6 +32,7 @@ from .fit import _ver
 
 log = logging.getLogger("moatgate.updater")
 HELPER_HEARTBEAT_MAX_AGE_S = 60.0
+HELPER_ONESHOT_HEARTBEAT_MAX_AGE_S = 150.0
 
 
 def atomic_write(path: Path, data: dict) -> None:
@@ -62,7 +63,20 @@ class Updater:
             if t:
                 t.cancel()
 
-    def _helper_max_age_s(self) -> float:
+    def _helper_max_age_s(self, mode: str = "") -> float:
+        if mode == "oneshot":
+            try:
+                return max(
+                    5.0,
+                    float(
+                        os.environ.get(
+                            "MOATGATE_HELPER_ONESHOT_MAX_AGE_S",
+                            str(HELPER_ONESHOT_HEARTBEAT_MAX_AGE_S),
+                        )
+                    ),
+                )
+            except ValueError:
+                return HELPER_ONESHOT_HEARTBEAT_MAX_AGE_S
         try:
             return max(5.0, float(os.environ.get("MOATGATE_HELPER_MAX_AGE_S", str(HELPER_HEARTBEAT_MAX_AGE_S))))
         except ValueError:
@@ -79,14 +93,13 @@ class Updater:
         if isinstance(hb, bool) or not isinstance(hb, (int, float)):
             return None
         mode = str(data.get("mode") or "").strip().lower()
-        # Systemd PathExists=update-request helpers run in "oneshot" mode (refreshed by
-        # moatgate-helper-heartbeat.timer); never deadlock updates if a timer tick lags or only
-        # the path unit is enabled. Continuous helpers (loop/fake/legacy) must heartbeat within
-        # _helper_max_age_s() (default 60 s).
-        if mode != "oneshot":
-            age = time.time() - float(hb)
-            if age > self._helper_max_age_s():
-                return None
+        # Systemd PathExists=update-request helpers run in "oneshot" mode (refreshed every 30 s
+        # by moatgate-helper-heartbeat.timer); enforce a wider max age (default 150 s, 5x timer,
+        # env-overridable via MOATGATE_HELPER_ONESHOT_MAX_AGE_S) so dead/uninstalled helpers are
+        # still rejected. Continuous helpers (loop/fake/legacy) must heartbeat within 60 s.
+        age = time.time() - float(hb)
+        if age > self._helper_max_age_s(mode):
+            return None
         return data
 
     def last_result(self) -> dict | None:

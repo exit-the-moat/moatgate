@@ -41,9 +41,32 @@ def _is_trusted_proxy(host: str | None, spec: str) -> bool:
     return False
 
 
+def _xff_resolved_ip(xff: str, trusted: str) -> str | None:
+    parts = [p.strip() for p in xff.split(",") if p.strip()]
+    if not parts:
+        return None
+    for hop in reversed(parts):
+        if not _is_trusted_proxy(hop, trusted):
+            return hop
+    return parts[0]
+
+
 def _warn_untrusted_xff_once(request: Request, direct: str | None, trusted: str) -> None:
-    if not request.headers.get("x-forwarded-for") and not request.headers.get("x-forwarded-proto"):
+    xff = request.headers.get("x-forwarded-for", "")
+    xfp = request.headers.get("x-forwarded-proto", "")
+    if not xff and not xfp:
         return
+    # Uvicorn's ProxyHeadersMiddleware rewrites request.client.host (and request.url.scheme)
+    # when the peer is in MOATGATE_TRUSTED_PROXIES, while leaving the X-Forwarded-* headers
+    # intact. Avoid logging a spurious warning when uvicorn already honored them.
+    if direct and xff:
+        xff_parts = [p.strip() for p in xff.split(",") if p.strip()]
+        xff_first = xff_parts[0] if xff_parts else None
+        xff_resolved = _xff_resolved_ip(xff, trusted)
+        proto = xfp.split(",")[0].strip().lower() if xfp else ""
+        proto_already_honored = (not proto) or (proto == request.url.scheme.lower())
+        if direct in (xff_first, xff_resolved) and proto_already_honored:
+            return
     if getattr(request.app.state, "_warned_untrusted_xff", False):
         return
     request.app.state._warned_untrusted_xff = True
@@ -62,13 +85,9 @@ def _client_ip(request: Request) -> str:
     trusted = getattr(settings, "trusted_proxies", "127.0.0.1") if settings else "127.0.0.1"
     if _is_trusted_proxy(direct, trusted):
         xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            parts = [p.strip() for p in xff.split(",") if p.strip()]
-            for hop in reversed(parts):
-                if not _is_trusted_proxy(hop, trusted):
-                    return hop
-            if parts:
-                return parts[0]
+        resolved = _xff_resolved_ip(xff, trusted)
+        if resolved:
+            return resolved
     else:
         _warn_untrusted_xff_once(request, direct, trusted)
     return direct
