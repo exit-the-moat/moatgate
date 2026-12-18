@@ -123,7 +123,7 @@ class PluginBuilder:
             "MOATGATE_MODELS_DIR": str(self.core.settings.models_dir),
             "MOATGATE_PLUGIN_ID": pid,
             "MOATGATE_PLUGIN_VERSION": ver,
-        })
+        }, strict=True)
 
         try:
             with open(log_path, "wb") as lf:

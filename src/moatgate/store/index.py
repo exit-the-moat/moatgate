@@ -7,6 +7,7 @@ are shown as "third-party index".
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import httpx
 
@@ -24,6 +25,28 @@ log = logging.getLogger("moatgate.index")
 
 INDEX_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
 MAX_INDEX_BYTES = 10 * 1024 * 1024  # 10 MiB cap on index.json / index.json.minisig
+MAX_INDEX_REDIRECTS = 5
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+
+
+def _is_disallowed_host(host: str | None) -> bool:
+    if not host:
+        return True
+    h = host.strip().lower().rstrip(".")
+    if h in ("localhost", "localhost.localdomain") or h.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+    except ValueError:
+        return False
+    return (
+        ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_unspecified
+    )
 
 
 def validate_index_name(name: str, *, allow_official: bool = False) -> str:
@@ -34,15 +57,17 @@ def validate_index_name(name: str, *, allow_official: bool = False) -> str:
     return name
 
 
-def validate_index_url(url: str, *, allow_insecure: bool = False) -> str:
+def validate_index_url(url: str, *, allow_insecure: bool = False, single: bool = False) -> str:
     if not isinstance(url, str) or not url.strip():
         raise ValueError("index url is required")
-    parts = [u.strip() for u in url.split(",") if u.strip()]
-    if not parts:
+    parts = [url.strip()] if single else [u.strip() for u in url.split(",") if u.strip()]
+    if not parts or not parts[0]:
         raise ValueError("index url is required")
     for part in parts:
         u = urlparse(part)
         if u.scheme == "https" and u.netloc:
+            if not allow_insecure and _is_disallowed_host(u.hostname):
+                raise ValueError(f"index url '{part}' points to a disallowed internal host")
             continue
         if allow_insecure and (u.scheme in ("http", "file") or (not u.scheme and Path(part).is_dir())):
             continue
@@ -71,16 +96,41 @@ class IndexState:
 def _read(url: str, name: str) -> bytes:
     u = urlparse(url)
     if u.scheme in ("http", "https"):
-        chunks: list[bytes] = []
-        total = 0
-        with httpx.stream("GET", url.rstrip("/") + "/" + name, timeout=30, follow_redirects=True) as r:
-            r.raise_for_status()
-            for chunk in r.iter_bytes():
-                total += len(chunk)
-                if total > MAX_INDEX_BYTES:
-                    raise ValueError(f"index file '{name}' exceeds {MAX_INDEX_BYTES} byte limit")
-                chunks.append(chunk)
-        return b"".join(chunks)
+        allow_insecure_env = os.environ.get("MOATGATE_ALLOW_INSECURE_INDEX", "").strip().lower() in ("1", "true", "yes")
+        target = url.rstrip("/") + "/" + name
+        initial_scheme = u.scheme
+        hops = 0
+        while True:
+            chunks: list[bytes] = []
+            total = 0
+            with httpx.stream("GET", target, timeout=30, follow_redirects=False) as r:
+                if r.status_code in _REDIRECT_STATUSES:
+                    if hops >= MAX_INDEX_REDIRECTS:
+                        raise ValueError(f"index fetch for '{name}' exceeded {MAX_INDEX_REDIRECTS} redirects")
+                    loc = r.headers.get("location")
+                    if not loc or not loc.strip():
+                        raise ValueError(f"index redirect for '{name}' missing Location header")
+                    next_url = urljoin(target, loc.strip())
+                    nu = urlparse(next_url)
+                    if nu.scheme not in ("http", "https"):
+                        raise ValueError(f"index redirect target '{next_url}' must use https://")
+                    if initial_scheme == "https" and nu.scheme != "https":
+                        raise ValueError(f"index redirect downgrade refused: '{next_url}' must use https://")
+                    validate_index_url(
+                        next_url,
+                        allow_insecure=(allow_insecure_env and initial_scheme == "http"),
+                        single=True,
+                    )
+                    target = next_url
+                    hops += 1
+                    continue
+                r.raise_for_status()
+                for chunk in r.iter_bytes():
+                    total += len(chunk)
+                    if total > MAX_INDEX_BYTES:
+                        raise ValueError(f"index file '{name}' exceeds {MAX_INDEX_BYTES} byte limit")
+                    chunks.append(chunk)
+            return b"".join(chunks)
     if url.startswith("file://"):
         p = url[7:]
         base = Path(p[1:] if re.match(r"^/[A-Za-z]:", p) else p)

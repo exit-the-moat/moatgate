@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -23,11 +24,14 @@ class LoginBody(BaseModel):
 async def login(body: LoginBody, request: Request, response: Response):
     store = request.app.state.auth
     client_ip = request.client.host if request.client else "unknown"
-    buckets = (f"login:user:{body.username}", f"login:ip:{client_ip}:{body.username}")
-    store.check_auth_throttle(*buckets)
+    uname_key = body.username if len(body.username) <= 64 else hashlib.sha256(body.username.encode("utf-8")).hexdigest()
+    ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
+    ip_bucket = f"login:ip_all:{client_ip}"
+    store.check_auth_throttle(ip_user_bucket)
+    store.check_auth_throttle(ip_bucket, multiplier=3)
     role = store.check_password(body.password, username=body.username)
     if not role:
-        store.record_auth_failure(*buckets)
+        store.record_auth_failure(ip_user_bucket, ip_bucket)
         request.app.state.db.event("auth.login_failed", {"username": body.username})
         raise APIError(401, "authentication_error", "wrong username or password")
     st = store.totp_status(body.username)
@@ -40,10 +44,10 @@ async def login(body: LoginBody, request: Request, response: Response):
                 extra={"totp_required": True},
             )
         if not store.verify_user_totp(body.username, body.totp_code):
-            store.record_auth_failure(*buckets)
+            store.record_auth_failure(ip_user_bucket, ip_bucket)
             request.app.state.db.event("auth.totp_failed", {"username": body.username})
             raise APIError(401, "authentication_error", "invalid authenticator or recovery code")
-    store.clear_auth_failures(*buckets)
+    store.clear_auth_failures(ip_user_bucket)
     tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https", path="/")

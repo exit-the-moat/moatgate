@@ -76,6 +76,30 @@ ALLOWED_ENV_KEYS: frozenset[str] = frozenset({
     "WH_ARCH_YAML",
 })
 
+ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
+    "MOATGATE_",
+    "TT_",
+    "TTNN_",
+    "FLASH_",
+    "Q4_",
+    "LTX_",
+    "H3_",
+    "H3IMG_",
+    "MM3_",
+    "DRAMA3_",
+    "SEEDVR2_",
+    "QWEN38_",
+    "QWEN4_",
+    "QWEN_",
+    "INK_",
+    "SERVE_",
+    "DF2_",
+    "PFL_",
+    "QI21_",
+    "H2_",
+    "WHISPER_",
+)
+
 _SECRET_KEY_RE = re.compile(
     r"(?:PASSWORD|PASSWD|SECRET|TOKEN|API[_-]?KEY|PRIVATE[_-]?KEY|CREDENTIAL|AUTH)",
     re.IGNORECASE,
@@ -90,21 +114,27 @@ def clean_subprocess_env(
     extra: dict[str, str] | None = None,
     *,
     extra_allow: tuple[str, ...] = (),
+    strict: bool = False,
 ) -> dict[str, str]:
     """Build a sanitized environment for child processes using an explicit allowlist.
 
+    When ``strict=False`` (default, for runners and quantizers), non-secret operator/plugin
+    prefixes in ``ALLOWED_ENV_PREFIXES`` are also inherited. When ``strict=True`` (for git
+    fetches, plugin builds, and fake smoke tests), only ``ALLOWED_ENV_KEYS`` + ``extra_allow``
+    are inherited.
+
     Secrets in ``os.environ`` (``MOATGATE_ADMIN_PASSWORD``, ``HF_TOKEN``, ``*_PASSWORD``,
-    ``*_API_KEY``, ``*_SECRET``, ``*_TOKEN``, etc.) are never inherited.
+    ``*_API_KEY``, ``*_SECRET``, ``*_TOKEN``, ``*_CREDENTIAL``, ``*_AUTH``, ``*_PRIVATE_KEY``)
+    are NEVER inherited regardless of prefix or strict mode.
     """
     allow_upper = {k.upper() for k in ALLOWED_ENV_KEYS} | {k.upper() for k in extra_allow}
     env: dict[str, str] = {}
     for k, v in os.environ.items():
-        ku = k.upper()
-        if ku not in allow_upper:
-            continue
         if is_secret_env_key(k):
             continue
-        env[k] = v
+        ku = k.upper()
+        if ku in allow_upper or (not strict and ku.startswith(ALLOWED_ENV_PREFIXES)):
+            env[k] = v
     if extra:
         for k, v in extra.items():
             if v is not None:

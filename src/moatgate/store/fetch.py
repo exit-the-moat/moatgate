@@ -33,7 +33,7 @@ class FetchError(Exception):
 
 def _git(*args: str, cwd: Path | None = None) -> str:
     p = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, timeout=600,
-                       env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"}))
+                       env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"}, strict=True))
     if p.returncode:
         raise FetchError(f"git {' '.join(args)}: {p.stderr.decode(errors='replace').strip()[-400:]}")
     return p.stdout.decode(errors="replace")
@@ -49,7 +49,7 @@ def tree_hash_git(repo: Path, commit: str) -> str:
         if typ != "blob":
             continue
         blob = subprocess.run(["git", "cat-file", "blob", sha], cwd=str(repo), capture_output=True, check=True,
-                              env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"})).stdout
+                              env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"}, strict=True)).stdout
         lines.append(f"{path}\0{hashlib.sha256(blob).hexdigest()}\n")
     return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
 

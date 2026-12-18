@@ -115,8 +115,28 @@ class AuthStore:
             window_s = 300.0
         return max_attempts, window_s
 
-    def check_auth_throttle(self, *buckets: str) -> None:
+    def _auth_max_buckets(self) -> int:
+        try:
+            return max(16, int(os.environ.get("MOATGATE_AUTH_FAIL_MAX_BUCKETS", "1024")))
+        except ValueError:
+            return 1024
+
+    def _prune_auth_fails(self, now: float, window_s: float, max_buckets: int) -> None:
+        expired = []
+        for k, q in self._auth_fails.items():
+            while q and now - q[0] > window_s:
+                q.popleft()
+            if not q:
+                expired.append(k)
+        for k in expired:
+            self._auth_fails.pop(k, None)
+        while len(self._auth_fails) > max_buckets:
+            oldest = next(iter(self._auth_fails))
+            self._auth_fails.pop(oldest, None)
+
+    def check_auth_throttle(self, *buckets: str, multiplier: int = 1) -> None:
         max_attempts, window_s = self._auth_limit()
+        limit = max(1, max_attempts * max(1, int(multiplier)))
         now = time.monotonic()
         for b in buckets:
             q = self._auth_fails.get(b)
@@ -124,7 +144,10 @@ class AuthStore:
                 continue
             while q and now - q[0] > window_s:
                 q.popleft()
-            if len(q) >= max_attempts:
+            if not q:
+                self._auth_fails.pop(b, None)
+                continue
+            if len(q) >= limit:
                 retry = max(1, int(window_s - (now - q[0])) + 1)
                 raise APIError(
                     429,
@@ -134,13 +157,19 @@ class AuthStore:
                 )
 
     def record_auth_failure(self, *buckets: str) -> None:
-        _, window_s = self._auth_limit()
+        max_attempts, window_s = self._auth_limit()
+        max_buckets = self._auth_max_buckets()
         now = time.monotonic()
+        maxlen = max(max_attempts * 4, 64)
         for b in buckets:
-            q = self._auth_fails.setdefault(b, deque())
+            q = self._auth_fails.pop(b, None)
+            if q is None:
+                q = deque(maxlen=maxlen)
             while q and now - q[0] > window_s:
                 q.popleft()
             q.append(now)
+            self._auth_fails[b] = q
+        self._prune_auth_fails(now, window_s, max_buckets)
 
     def clear_auth_failures(self, *buckets: str) -> None:
         for b in buckets:

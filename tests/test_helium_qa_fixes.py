@@ -593,3 +593,194 @@ def test_h10_h11_h28_h30_store_controller_prune_and_override(tmp_path):
             asyncio.run(core.controller.apply(Plan(assignments=[])))
         core.controller._shutting_down = False
 
+
+# ---- H2-01: Operator/plugin env prefixes survive clean_subprocess_env while secrets are stripped ----
+def test_h2_01_operator_env_prefixes_survive_and_secrets_stripped(monkeypatch):
+    operator_vars = {
+        "MOATGATE_QWEN38_FLASH_NEXT_CMD": "/usr/local/bin/q38",
+        "MOATGATE_DF2_MAX_B": "8",
+        "MOATGATE_PLAIN_MAX_B": "32",
+        "FLASH_CODE_DIR": "/opt/flash",
+        "Q4_CODE_DIR": "/opt/q4",
+        "Q4_QUANT": "bf4_bf8",
+        "LTX_WORK_DIR": "/opt/ltx",
+        "H3_ROOT_DIR": "/opt/h3",
+        "DRAMA3_WORK_DIR": "/opt/drama3",
+        "MOATGATE_H3_QUANT_CMD": "/opt/h3/quant.sh",
+        "MOATGATE_MUSIC3_QUANT_CMD": "/opt/mm3/quant.sh",
+        "MOATGATE_H3IMG_QUANT_CMD": "/opt/h3img/quant.sh",
+        "TT_LOGGER_LEVEL": "INFO",
+        "TT_METAL_INSPECTOR": "0",
+        "QWEN38_FN_CACHE_DIR": "/var/cache/q38",
+        "Q4_CACHE_DIR": "/var/cache/q4",
+        "MOATGATE_FAKE_FAIL_OPEN": "1",
+        "TTNN_CONFIG_OVERRIDES": "{}",
+        "H3IMG_WORK_DIR": "/opt/h3img",
+        "MM3_WORK_DIR": "/opt/mm3",
+        "SEEDVR2_WORK_DIR": "/opt/seedvr2",
+        "QWEN4_DIR": "/opt/qwen4",
+        "QWEN_CACHE": "/var/cache/qwen",
+        "INK_LMH_AF": "64",
+        "SERVE_MAX_CTX": "auto",
+        "DF2_MAXC": "768",
+        "PFL_MM2D": "1",
+        "QI21_WORK_DIR": "/opt/qi21",
+        "H2_WORK_DIR": "/opt/h2",
+        "WHISPER_MODEL": "large-v3",
+    }
+    secret_vars = {
+        "MOATGATE_ADMIN_PASSWORD": "super-secret-pw",
+        "MOATGATE_OIDC_CLIENT_SECRET": "oidc-secret",
+        "MOATGATE_AUTH_TOKEN": "tok-123",
+        "HF_TOKEN": "hf_secret_token",
+        "TT_API_KEY": "tt-api-key",
+        "FLASH_PRIVATE_KEY": "priv-key",
+        "QWEN_CREDENTIAL": "cred-val",
+        "CUSTOM_API_KEY": "ak-secret",
+        "MY_DB_PASSWORD": "db-pw",
+        "JWT_SECRET": "jwt-sec",
+    }
+    for k, v in {**operator_vars, **secret_vars, "RANDOM_UNRELATED_VAR": "dropme", "TT_METAL_HOME": "/opt/tt"}.items():
+        monkeypatch.setenv(k, v)
+
+    env = clean_subprocess_env()
+    for k, v in operator_vars.items():
+        assert env.get(k) == v, f"operator env var {k} was dropped"
+    for k in secret_vars:
+        assert k not in env, f"secret env var {k} leaked"
+    assert "RANDOM_UNRELATED_VAR" not in env
+    assert env.get("TT_METAL_HOME") == "/opt/tt"
+
+    strict_env = clean_subprocess_env(strict=True)
+    assert strict_env.get("TT_METAL_HOME") == "/opt/tt"
+    assert "FLASH_CODE_DIR" not in strict_env
+    assert "MOATGATE_DF2_MAX_B" not in strict_env
+    for k in secret_vars:
+        assert k not in strict_env
+
+
+# ---- H2-02: Per-(IP, user) + per-IP login throttling and bounded/pruned _auth_fails ----
+def test_h2_02_login_throttle_per_ip_and_bounded_buckets(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOATGATE_LOGIN_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("MOATGATE_AUTH_FAIL_MAX_BUCKETS", "20")
+    s = make_settings(tmp_path)
+    app = create_app(s)
+
+    with TestClient(app, client=("10.1.1.1", 50000)) as client_a, \
+            TestClient(app, client=("10.99.99.99", 50001)) as client_b, \
+            TestClient(app, client=("10.2.2.2", 50002)) as client_c:
+        # 3 failed attempts from client A lock out client A for admin
+        for _ in range(3):
+            r = client_a.post("/api/auth/login", json={"username": "admin", "password": "wrong-password"})
+            assert r.status_code == 401
+        assert client_a.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW}).status_code == 429
+
+        # Client B from a different IP can still log in as admin (no unauthenticated lockout DoS)
+        r_b = client_b.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW})
+        assert r_b.status_code == 200, r_b.text
+
+        # Client C spraying nonexistent usernames hits per-IP rate limit (3 * 3 = 9 attempts)
+        for i in range(9):
+            r = client_c.post("/api/auth/login", json={"username": f"nonexistent-{i}", "password": "bad"})
+            assert r.status_code == 401
+        r_spray = client_c.post("/api/auth/login", json={"username": "nonexistent-99", "password": "bad"})
+        assert r_spray.status_code == 429
+
+        # _auth_fails is strictly bounded to MOATGATE_AUTH_FAIL_MAX_BUCKETS and prunes expired entries
+        store = app.state.auth
+        for i in range(60):
+            store.record_auth_failure(f"login:ip:192.0.2.{i}:user{i}")
+        assert len(store._auth_fails) <= 20
+
+        # Insert a stale expired bucket and verify it is pruned
+        from collections import deque
+        store._auth_fails["login:ip:stale:ghost"] = deque([time.monotonic() - 1000.0])
+        store.check_auth_throttle("login:ip:stale:ghost")
+        assert "login:ip:stale:ghost" not in store._auth_fails
+
+
+# ---- H2-03: Index _read manual redirect validation (no downgrade, no internal SSRF, max 5 hops) ----
+def test_h2_03_index_redirect_validation(monkeypatch):
+    import httpx as _httpx
+
+    class _FakeResp:
+        def __init__(self, status_code: int, headers: dict[str, str] | None = None, body: bytes = b""):
+            self.status_code = status_code
+            self.headers = headers or {}
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise _httpx.HTTPStatusError("err", request=None, response=None)
+
+        def iter_bytes(self):
+            if self._body:
+                yield self._body
+
+    def _run_redirects(route_map: dict[str, _FakeResp]):
+        seen_calls = []
+
+        def _fake_stream(method, url, timeout=30, follow_redirects=True):
+            assert follow_redirects is False, "_read must set follow_redirects=False"
+            seen_calls.append(url)
+            return route_map[url]
+
+        monkeypatch.setattr(_httpx, "stream", _fake_stream)
+        return seen_calls
+
+    # Valid relative + HTTPS redirect succeeds
+    calls = _run_redirects({
+        "https://example.com/idx/index.json": _FakeResp(302, {"location": "/v2/index.json"}),
+        "https://example.com/v2/index.json": _FakeResp(301, {"location": "https://cdn.example.com/index.json"}),
+        "https://cdn.example.com/index.json": _FakeResp(200, body=b'{"schema":1}'),
+    })
+    assert _read("https://example.com/idx", "index.json") == b'{"schema":1}'
+    assert calls == [
+        "https://example.com/idx/index.json",
+        "https://example.com/v2/index.json",
+        "https://cdn.example.com/index.json",
+    ]
+
+    # https -> http downgrade refused
+    _run_redirects({
+        "https://example.com/idx/index.json": _FakeResp(302, {"location": "http://example.com/index.json"}),
+    })
+    with pytest.raises(ValueError, match="https"):
+        _read("https://example.com/idx", "index.json")
+
+    # Redirect to internal metadata / loopback / localhost / file:// refused
+    for bad_loc in (
+        "https://169.254.169.254/latest/meta-data",
+        "https://127.0.0.1/index.json",
+        "https://[::1]/index.json",
+        "https://localhost/index.json",
+        "file:///etc/passwd",
+    ):
+        _run_redirects({
+            "https://example.com/idx/index.json": _FakeResp(302, {"location": bad_loc}),
+        })
+        with pytest.raises(ValueError):
+            _read("https://example.com/idx", "index.json")
+
+    # Redirect missing Location refused
+    _run_redirects({
+        "https://example.com/idx/index.json": _FakeResp(302, {}),
+    })
+    with pytest.raises(ValueError, match="Location"):
+        _read("https://example.com/idx", "index.json")
+
+    # Exceeding 5 redirect hops refused
+    chain = {
+        f"https://example.com/h{i}/index.json": _FakeResp(302, {"location": f"https://example.com/h{i + 1}/index.json"})
+        for i in range(6)
+    }
+    _run_redirects(chain)
+    with pytest.raises(ValueError, match="redirects"):
+        _read("https://example.com/h0", "index.json")
+

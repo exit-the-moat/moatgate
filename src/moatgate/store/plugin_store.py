@@ -287,7 +287,7 @@ class PluginStore:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "pytest", "-q", str(suite),
                 cwd=str(p.path),
-                env=clean_subprocess_env({"PYTHONUNBUFFERED": "1"}),
+                env=clean_subprocess_env({"PYTHONUNBUFFERED": "1"}, strict=(suite == "tests/fake")),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
