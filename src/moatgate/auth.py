@@ -188,6 +188,66 @@ class AuthStore:
         for b in buckets:
             self._auth_fails.pop(b, None)
 
+    def reserve_auth_attempt(self, *bucket_specs: str | tuple[str, int]) -> float:
+        """Atomically check throttle limits and pre-charge an attempt before awaiting async verification.
+
+        Each item in ``bucket_specs`` is either a bucket name (multiplier=1) or ``(bucket, multiplier)``.
+        Returns the timestamp token charged into every bucket so callers can call ``release_auth_attempt``
+        to undo only this attempt on success without clearing prior unrelated failures in shared buckets.
+        """
+        specs: list[tuple[str, int]] = [
+            (s, 1) if isinstance(s, str) else (s[0], max(1, int(s[1])))
+            for s in bucket_specs
+        ]
+        max_attempts, window_s = self._auth_limit()
+        max_buckets = self._auth_max_buckets()
+        now = time.monotonic()
+        for b, mult in specs:
+            limit = max(1, max_attempts * mult)
+            q = self._auth_fails.get(b)
+            if not q:
+                continue
+            while q and now - q[0] > window_s:
+                q.popleft()
+            if not q:
+                self._auth_fails.pop(b, None)
+                continue
+            if len(q) >= limit:
+                backoff_s = min(window_s, float(2 ** min(10, len(q) - limit + 1)))
+                elapsed = now - q[-1]
+                if elapsed < backoff_s:
+                    retry = max(1, int(backoff_s - elapsed) + 1)
+                    raise APIError(
+                        429,
+                        "rate_limit_error",
+                        "too many failed authentication attempts; try again later",
+                        retry_after=retry,
+                    )
+        maxlen = max(max_attempts * 4, 64)
+        for b, _mult in specs:
+            q = self._auth_fails.pop(b, None)
+            if q is None:
+                q = deque(maxlen=maxlen)
+            while q and now - q[0] > window_s:
+                q.popleft()
+            q.append(now)
+            self._auth_fails[b] = q
+        self._prune_auth_fails(now, window_s, max_buckets)
+        return now
+
+    def release_auth_attempt(self, token: float, *buckets: str) -> None:
+        """Remove a single previously reserved attempt token from the given buckets."""
+        for b in buckets:
+            q = self._auth_fails.get(b)
+            if not q:
+                continue
+            try:
+                q.remove(token)
+            except ValueError:
+                pass
+            if not q:
+                self._auth_fails.pop(b, None)
+
     # ---- first start ----
     def bootstrap(self, admin_password: str | None, log) -> None:
         """Generate the admin password and an admin API key at first start; print them once (plan section 6)."""

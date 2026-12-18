@@ -127,16 +127,15 @@ async def login(body: LoginBody, request: Request, response: Response):
     uname_key = body.username if len(body.username) <= 64 else hashlib.sha256(body.username.encode("utf-8")).hexdigest()
     ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
     ip_bucket = f"login:ip_all:{client_ip}"
-    store.check_auth_throttle(ip_user_bucket)
-    store.check_auth_throttle(ip_bucket, multiplier=3)
+    token = store.reserve_auth_attempt((ip_user_bucket, 1), (ip_bucket, 3))
     role = await asyncio.to_thread(store.check_password, body.password, username=body.username)
     if not role:
-        store.record_auth_failure(ip_user_bucket, ip_bucket)
         request.app.state.db.event("auth.login_failed", {"username": body.username})
         raise APIError(401, "authentication_error", "wrong username or password")
     st = store.totp_status(body.username)
     if st["enabled"]:
         if not body.totp_code or not body.totp_code.strip():
+            store.release_auth_attempt(token, ip_user_bucket, ip_bucket)
             raise APIError(
                 401,
                 "totp_required",
@@ -144,10 +143,10 @@ async def login(body: LoginBody, request: Request, response: Response):
                 extra={"totp_required": True},
             )
         if not store.verify_user_totp(body.username, body.totp_code):
-            store.record_auth_failure(ip_user_bucket, ip_bucket)
             request.app.state.db.event("auth.totp_failed", {"username": body.username})
             raise APIError(401, "authentication_error", "invalid authenticator or recovery code")
     store.clear_auth_failures(ip_user_bucket)
+    store.release_auth_attempt(token, ip_bucket)
     tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
                         secure=_cookie_secure(request), path="/")
@@ -217,14 +216,10 @@ async def totp_disable(body: TotpDisableBody, request: Request, p: Principal = D
         raise APIError(400, "invalid_request_error", "TOTP disable requires a user session")
     store = request.app.state.auth
     bucket = f"totp:{p.name}"
-    store.check_auth_throttle(bucket)
-    try:
-        res = await asyncio.to_thread(store.totp_disable, p.name, body.password, body.code)
-        store.clear_auth_failures(bucket)
-        return res
-    except APIError:
-        store.record_auth_failure(bucket)
-        raise
+    store.reserve_auth_attempt(bucket)
+    res = await asyncio.to_thread(store.totp_disable, p.name, body.password, body.code)
+    store.clear_auth_failures(bucket)
+    return res
 
 
 @router.delete("/users/{username}/totp")
@@ -286,9 +281,8 @@ async def change_password(body: PasswordBody, request: Request, p: Principal = D
     uname_key = p.name if len(p.name) <= 64 else hashlib.sha256(p.name.encode("utf-8")).hexdigest()
     user_bucket = f"password:{uname_key}"
     ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
-    store.check_auth_throttle(user_bucket, ip_user_bucket)
+    store.reserve_auth_attempt(user_bucket, ip_user_bucket)
     if not await asyncio.to_thread(store.check_password, body.current_password, username=p.name):
-        store.record_auth_failure(user_bucket, ip_user_bucket)
         request.app.state.db.event("auth.password_change_failed", {"username": p.name}, p.name)
         raise APIError(401, "authentication_error", "current password is incorrect")
     store.clear_auth_failures(user_bucket, ip_user_bucket)

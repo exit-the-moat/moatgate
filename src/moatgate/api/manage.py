@@ -453,13 +453,33 @@ async def set_model_settings(name: str, body: ModelSettings, request: Request, p
                 f"{pl.id} requires accepting hosted-service operator terms before setting allowed_for={body.allowed_for}",
                 extra={"plugin": pl.id, "licence": pl.manifest.licence.model_dump()},
             )
-    saved = body.model_dump(exclude_none=True)
-    if "allowed_for" not in body.model_fields_set:
-        existing_row = c.db.one("SELECT body FROM model_settings WHERE name=?", (name,))
-        if existing_row:
-            prev = json.loads(existing_row["body"])
-            if "allowed_for" in prev:
-                saved["allowed_for"] = prev["allowed_for"]
+    existing_row = c.db.one("SELECT body FROM model_settings WHERE name=?", (name,))
+    prev = json.loads(existing_row["body"]) if existing_row else {}
+    saved: dict = {
+        "load_on_demand": False,
+        "sampling_policy_openai": "reject",
+        "sampling_policy_anthropic": "clamp",
+    }
+    for k in ("load_on_demand", "sampling_policy_openai", "sampling_policy_anthropic"):
+        if k in prev:
+            saved[k] = prev[k]
+    if prev.get("allowed_for_explicit") and prev.get("allowed_for") is not None:
+        saved["allowed_for"] = prev["allowed_for"]
+        saved["allowed_for_explicit"] = True
+    elif prev.get("allowed_for") in ("organisation", "anyone"):
+        saved["allowed_for"] = prev["allowed_for"]
+
+    patch = body.model_dump(include=body.model_fields_set)
+    for k in ("load_on_demand", "sampling_policy_openai", "sampling_policy_anthropic"):
+        if k in patch:
+            saved[k] = patch[k]
+    if "allowed_for" in body.model_fields_set:
+        if body.allowed_for is None:
+            saved.pop("allowed_for", None)
+            saved.pop("allowed_for_explicit", None)
+        else:
+            saved["allowed_for"] = body.allowed_for
+            saved["allowed_for_explicit"] = True
     c.db.execute("INSERT INTO model_settings(name,body) VALUES(?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body",
                  (name, json.dumps(saved)))
     c.db.event("model.settings", {"name": name, **saved}, p.name)

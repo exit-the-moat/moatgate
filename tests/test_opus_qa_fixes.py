@@ -668,3 +668,248 @@ def test_o09_login_scrypt_nonblocking_and_dummy_hash_for_unknown_user(tmp_path, 
     with TestClient(app):
         ticks = asyncio.run(_run_concurrent())
     assert ticks >= 5, f"event loop was blocked during login scrypt (ticks={ticks})"
+
+
+# ---- O2-01: Legacy model_settings allowed_for="local" migrated & explicit opt-in enforced ----
+def test_o2_01_legacy_allowed_for_local_migrated_and_explicit_opt_in_enforced(tmp_path):
+    from moatgate.db import DB
+
+    # 1. Verify DB migration #5 strips legacy unedited allowed_for="local" while preserving explicit rows
+    db_path = tmp_path / "upgrade.sqlite"
+    db = DB(db_path)
+    assert db.schema_version() == 5
+    # Simulate an upgraded v4 DB by resetting user_version=4 and inserting pre-migration rows
+    db.execute("PRAGMA user_version = 4")
+    db.execute(
+        "INSERT INTO model_settings(name, body) VALUES(?, ?)",
+        ("legacy-model", json.dumps({"load_on_demand": False, "allowed_for": "local"})),
+    )
+    db.execute(
+        "INSERT INTO model_settings(name, body) VALUES(?, ?)",
+        ("explicit-local", json.dumps({"load_on_demand": False, "allowed_for": "local", "allowed_for_explicit": True})),
+    )
+    db.execute(
+        "INSERT INTO model_settings(name, body) VALUES(?, ?)",
+        ("org-model", json.dumps({"load_on_demand": True, "allowed_for": "organisation"})),
+    )
+    db.close()
+
+    db2 = DB(db_path)
+    assert db2.schema_version() == 5
+    leg = json.loads(db2.one("SELECT body FROM model_settings WHERE name='legacy-model'")["body"])
+    exp = json.loads(db2.one("SELECT body FROM model_settings WHERE name='explicit-local'")["body"])
+    org = json.loads(db2.one("SELECT body FROM model_settings WHERE name='org-model'")["body"])
+    assert "allowed_for" not in leg
+    assert leg["load_on_demand"] is False
+    assert exp["allowed_for"] == "local" and exp["allowed_for_explicit"] is True
+    assert org["allowed_for"] == "organisation" and org["load_on_demand"] is True
+    db2.close()
+
+    # 2. End-to-end gateway check: legacy row does NOT lock out non-admin, explicit PUT DOES lock out non-admin
+    pdir = tmp_path / "plugins"
+    _write_plugin(pdir, "openchat", {
+        "schema": 1, "id": "openchat", "version": "1.0.0", "display_name": "Open Chat",
+        "modality": "chat", "api": ["POST /v1/chat/completions"], "model_names": ["openchat"], "fake": True,
+        "runtime": {"entry": ["python", "-m", "moatgate_runner.fakes", "--modality", "chat"]},
+        "topologies": [{"name": "c1", "cards": 1}],
+        "licence": {"spdx": "Apache-2.0", "osi": True},
+    })
+    s = make_settings(tmp_path / "app", dev_plugin_dirs=[pdir], fake_cards=1)
+    with TestClient(create_app(s)) as c:
+        _, adm = _admin_key(c)
+        guest_key = c.post("/api/keys", json={"name": "guest", "scopes": {"admin": False}}, headers=adm).json()["key"]
+        guest = {"Authorization": f"Bearer {guest_key}"}
+        download_all(c, adm)
+        sw = apply(c, adm, [{"plugin": "openchat", "topology": "c1", "cards": [0]}])
+        assert sw["state"] == "done"
+
+        # Even if a legacy row without allowed_for_explicit is inserted directly, non-admin stays allowed
+        c.app.state.db.execute(
+            "INSERT OR REPLACE INTO model_settings(name, body) VALUES(?, ?)",
+            ("openchat", json.dumps({"load_on_demand": False, "allowed_for": "local"})),
+        )
+        r_ok = c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=guest)
+        assert r_ok.status_code == 200, r_ok.text
+        assert "openchat" in [m["id"] for m in c.get("/v1/models", headers=guest).json()["data"]]
+
+        # Toggling load_on_demand without sending allowed_for cleans legacy row and keeps non-admin allowed
+        r_tog = c.put("/api/models/openchat/settings", json={"load_on_demand": True}, headers=adm)
+        assert r_tog.status_code == 200, r_tog.text
+        assert "allowed_for" not in r_tog.json()
+        assert c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=guest).status_code == 200
+
+        # Explicit PUT {"allowed_for": "local"} DOES enforce admin-only (403 for non-admin, 200 for admin)
+        r_exp = c.put("/api/models/openchat/settings", json={"allowed_for": "local"}, headers=adm)
+        assert r_exp.status_code == 200, r_exp.text
+        assert r_exp.json()["allowed_for"] == "local" and r_exp.json()["allowed_for_explicit"] is True
+        assert c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=guest).status_code == 403
+        assert "openchat" not in [m["id"] for m in c.get("/v1/models", headers=guest).json()["data"]]
+        assert c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=adm).status_code == 200
+
+        # Subsequent UI-style toggle (omitting allowed_for) preserves explicit admin-only restriction
+        r_tog2 = c.put("/api/models/openchat/settings", json={"load_on_demand": False}, headers=adm)
+        assert r_tog2.status_code == 200 and r_tog2.json().get("allowed_for") == "local"
+        assert c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=guest).status_code == 403
+
+        # Explicitly clearing allowed_for=None restores non-admin access
+        r_clr = c.put("/api/models/openchat/settings", json={"allowed_for": None}, headers=adm)
+        assert r_clr.status_code == 200 and "allowed_for" not in r_clr.json()
+        assert c.post("/v1/chat/completions", json={"model": "openchat", "messages": [{"role": "user", "content": "hi"}]},
+                      headers=guest).status_code == 200
+
+    # 3. Verify Models.tsx does not echo n.settings (including legacy allowed_for) on UI toggles
+    models_tsx = (ROOT / "web" / "src" / "pages" / "Models.tsx").read_text(encoding="utf-8")
+    assert "...n.settings" not in models_tsx
+
+
+# ---- O2-02: DELETE /api/plugins/{pid}?weights=true deletes unshared weights & logs plugin.remove ----
+def test_o2_02_plugin_remove_with_weights_succeeds_and_preserves_shared(tmp_path):
+    pdir_dev = tmp_path / "dev_plugins"
+    _write_plugin(pdir_dev, "shared-peer", {
+        "schema": 1, "id": "shared-peer", "version": "1.0.0", "display_name": "Shared Peer",
+        "modality": "chat", "api": ["POST /v1/chat/completions"], "model_names": ["shared-peer"], "fake": True,
+        "runtime": {"entry": ["python", "-m", "moatgate_runner.fakes", "--modality", "chat"]},
+        "topologies": [{"name": "cpu", "cards": 0}],
+        "models": [{"repo": "example-org/shared-weights", "revision": "main", "licence": "Apache-2.0"}],
+        "licence": {"spdx": "Apache-2.0", "osi": True},
+    })
+
+    s = make_settings(tmp_path / "data", dev_plugin_dirs=[pdir_dev], fake_cards=1)
+    # Install a store-managed plugin under plugins_dir declaring one unshared weight and one shared weight
+    inst_dir = s.plugins_dir / "removable-plug" / "1.0.0"
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    (inst_dir / "moatgate.yaml").write_text(yaml.safe_dump({
+        "schema": 1, "id": "removable-plug", "version": "1.0.0", "display_name": "Removable Plug",
+        "modality": "chat", "api": ["POST /v1/chat/completions"], "model_names": ["removable-plug"], "fake": True,
+        "runtime": {"entry": ["python", "-m", "moatgate_runner.fakes", "--modality", "chat"]},
+        "topologies": [{"name": "cpu", "cards": 0}],
+        "models": [
+            {"repo": "example-org/only-removable", "revision": "main", "licence": "Apache-2.0"},
+            {"repo": "example-org/shared-weights", "revision": "main", "licence": "Apache-2.0"},
+        ],
+        "licence": {"spdx": "Apache-2.0", "osi": True},
+    }), encoding="utf-8")
+
+    with TestClient(create_app(s)) as c:
+        _, adm = _admin_key(c)
+        c.app.state.db.execute(
+            "INSERT INTO plugin_installs(id,version,source,trust,installed,approved_by) VALUES(?,?,?,?,?,?)",
+            ("removable-plug", "1.0.0", "test", "community", time.time(), "admin"),
+        )
+        c.app.state.core.store.activate("removable-plug", "1.0.0")
+        download_all(c, adm)
+        dl = c.app.state.core.downloads
+        unshared_path = dl.path("example-org/only-removable", "main")
+        shared_path = dl.path("example-org/shared-weights", "main")
+        assert unshared_path.is_dir() and shared_path.is_dir()
+
+        # DELETE /api/plugins/removable-plug?weights=true must succeed (200), remove only unshared weights, and log event
+        r_del = c.delete("/api/plugins/removable-plug?weights=true", headers=adm)
+        assert r_del.status_code == 200, r_del.text
+        body = r_del.json()
+        assert body["code"] is True
+        assert body["weights"] == ["example-org/only-removable"]
+        assert not unshared_path.exists()
+        assert shared_path.is_dir()
+
+        # Verify plugin.remove event was recorded
+        ev = c.app.state.db.one("SELECT kind, detail FROM events WHERE kind='plugin.remove' ORDER BY id DESC LIMIT 1")
+        assert ev is not None
+        detail = json.loads(ev["detail"])
+        assert detail["id"] == "removable-plug"
+        assert detail["weights"] == ["example-org/only-removable"]
+
+        # O-03 external guard remains intact: external POST /api/downloads/delete on undeclared repo still returns 404
+        rogue = s.models_dir / "rogue-org" / "undeclared@main"
+        rogue.mkdir(parents=True, exist_ok=True)
+        (rogue / "w.bin").write_bytes(b"keep")
+        r_ext = c.post("/api/downloads/delete", json={"repo": "rogue-org/undeclared", "revision": "main"}, headers=adm)
+        assert r_ext.status_code == 404, r_ext.text
+        assert (rogue / "w.bin").is_file()
+
+
+# ---- O2-03: Concurrent auth requests cannot bypass brute-force throttle ----
+def test_o2_03_concurrent_auth_attempts_cannot_bypass_throttle(tmp_path, monkeypatch):
+    import httpx
+
+    orig_verify = auth_mod.verify_password
+
+    def slow_verify(pw: str, stored: str) -> bool:
+        time.sleep(0.05)
+        return orig_verify(pw, stored)
+
+    monkeypatch.setattr(auth_mod, "verify_password", slow_verify)
+
+    # 1. 40 concurrent wrong-password logins with default limit (10): at most 10 get 401, rest immediately get 429
+    s1 = make_settings(tmp_path / "login_conc")
+    app1 = create_app(s1)
+
+    async def _burst_login():
+        transport = httpx.ASGITransport(app=app1)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            resps = await asyncio.gather(*[
+                ac.post("/api/auth/login", json={"username": "admin", "password": f"wrong-{i}"})
+                for i in range(40)
+            ])
+            return [r.status_code for r in resps]
+
+    with TestClient(app1):
+        codes = asyncio.run(_burst_login())
+    assert codes.count(401) <= 10, f"throttle bypassed: {codes.count(401)} x 401, {codes.count(429)} x 429"
+    assert codes.count(401) == 10 and codes.count(429) == 30, codes
+
+    # 2. Successful logins release their single reservation from the shared IP bucket (no NAT self-DoS)
+    monkeypatch.setattr(auth_mod, "verify_password", orig_verify)
+    s_nat = make_settings(tmp_path / "nat_ok")
+    with TestClient(create_app(s_nat), client=("10.50.0.1", 50000)) as c_nat:
+        for _ in range(35):
+            r_ok = c_nat.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW})
+            assert r_ok.status_code == 200, r_ok.text
+
+    # 3. Concurrent change_password & totp/disable bursts also respect the throttle
+    monkeypatch.setattr(auth_mod, "verify_password", slow_verify)
+    monkeypatch.setenv("MOATGATE_LOGIN_MAX_ATTEMPTS", "5")
+    s2 = make_settings(tmp_path / "pw_totp_conc")
+    app2 = create_app(s2)
+
+    async def _burst_pw_and_totp():
+        transport = httpx.ASGITransport(app=app2)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+            r_in = await ac.post("/api/auth/login", json={"username": "admin", "password": ADMIN_PW})
+            assert r_in.status_code == 200
+            hdr = {"x-moatgate-csrf": "1"}
+
+            # 20 concurrent wrong current_password attempts on /api/auth/password
+            pw_resps = await asyncio.gather(*[
+                ac.post(
+                    "/api/auth/password",
+                    json={"current_password": f"bad-{i}", "password": "new-password-1234"},
+                    headers=hdr,
+                )
+                for i in range(20)
+            ])
+            pw_codes = [r.status_code for r in pw_resps]
+
+            # Enable TOTP, then fire 20 concurrent wrong-password /api/auth/totp/disable attempts
+            setup = (await ac.post("/api/auth/totp/setup", headers=hdr)).json()
+            assert (await ac.post("/api/auth/totp/enable", json={"code": totp_code(setup["secret"])}, headers=hdr)).status_code == 200
+            totp_resps = await asyncio.gather(*[
+                ac.post(
+                    "/api/auth/totp/disable",
+                    json={"password": f"bad-{i}", "code": "000000"},
+                    headers=hdr,
+                )
+                for i in range(20)
+            ])
+            totp_codes = [r.status_code for r in totp_resps]
+            return pw_codes, totp_codes
+
+    with TestClient(app2):
+        pw_codes, totp_codes = asyncio.run(_burst_pw_and_totp())
+    assert pw_codes.count(401) == 5 and pw_codes.count(429) == 15, pw_codes
+    assert totp_codes.count(401) == 5 and totp_codes.count(429) == 15, totp_codes

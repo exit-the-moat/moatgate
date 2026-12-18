@@ -655,7 +655,7 @@ class Downloads:
             active = True
         return active
 
-    def delete(self, repo: str, revision: str, in_use: bool) -> None:
+    def delete(self, repo: str, revision: str, in_use: bool, *, require_declared: bool = True) -> None:
         if (
             not isinstance(repo, str) or not isinstance(revision, str)
             or not repo or not revision
@@ -684,7 +684,7 @@ class Downloads:
             if not bg.is_set():
                 raise APIError(409, "invalid_request_error",
                                f"{repo} background download/quantize thread is still stopping; try again shortly")
-        if not self.find_declared(repo, revision):
+        if require_declared and not self.find_declared(repo, revision):
             raise APIError(404, "not_found_error", f"{repo}@{revision} is not declared by any installed plugin")
         self._bg_events.pop(k, None)
         self._cancel_events.pop(k, None)

@@ -152,6 +152,14 @@ MIGRATIONS: list[str] = [
     ALTER TABLE users ADD COLUMN totp_recovery_hashes TEXT NOT NULL DEFAULT '[]';
     ALTER TABLE users ADD COLUMN totp_last_step INTEGER;
     """,
+    # 5: strip legacy default allowed_for="local" from model_settings unless explicitly opted in
+    """
+    UPDATE model_settings
+    SET body = json_remove(body, '$.allowed_for')
+    WHERE json_valid(body)
+      AND json_extract(body, '$.allowed_for') = 'local'
+      AND COALESCE(json_extract(body, '$.allowed_for_explicit'), 0) != 1;
+    """,
 ]
 
 

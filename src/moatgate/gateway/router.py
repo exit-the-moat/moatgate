@@ -43,6 +43,10 @@ def model_settings(db, name: str) -> dict:
     return base
 
 
+def _is_explicit_local_only(st: dict) -> bool:
+    return st.get("allowed_for") == "local" and bool(st.get("allowed_for_explicit"))
+
+
 class Gateway:
     def __init__(self, core):
         self.core = core
@@ -182,7 +186,7 @@ class Gateway:
                     extra={"plugin": p.id, "licence": p.manifest.licence.model_dump()},
                 )
             st = model_settings(self.core.db, name)
-            if st.get("allowed_for") == "local":
+            if _is_explicit_local_only(st):
                 raise APIError(
                     403,
                     "permission_error",
@@ -203,7 +207,7 @@ class Gateway:
                 if principal and not principal.allows_model(n, p.manifest.modality):
                     continue
                 st = model_settings(self.core.db, n)
-                if principal and not principal.is_admin and st.get("allowed_for") == "local":
+                if principal and not principal.is_admin and _is_explicit_local_only(st):
                     continue
                 if any(i.accepting and i.state == "ready" for i in self.core.controller.instances_for_model(n)):
                     out.append(n)

@@ -398,6 +398,17 @@ class PluginStore:
             raise APIError(400, "invalid_request_error", f"{pid} is a local dev folder; remove the folder instead")
         removed = {"code": False, "caches": False, "weights": []}
         models = p.manifest.models if p else []
+        if delete_weights and models:
+            still = {
+                (w.repo, w.revision)
+                for oid, pl in self.reg.plugins.items()
+                if oid != pid
+                for w in pl.manifest.models
+            }
+            for w in models:
+                if (w.repo, w.revision) not in still:
+                    self.core.downloads.delete(w.repo, w.revision, in_use=False, require_declared=False)
+                    removed["weights"].append(w.repo)
         d = _safe_child(self.s.plugins_dir, pid)
         if d.exists():
             shutil.rmtree(d)
@@ -409,12 +420,6 @@ class PluginStore:
             shutil.rmtree(cache_d)
             removed["caches"] = True
         self.reg.scan()
-        if delete_weights:
-            still = {(w.repo, w.revision) for pl in self.reg.plugins.values() for w in pl.manifest.models}
-            for w in models:
-                if (w.repo, w.revision) not in still:
-                    self.core.downloads.delete(w.repo, w.revision, in_use=False)
-                    removed["weights"].append(w.repo)
         self.db.event("plugin.remove", {"id": pid, **removed}, principal)
         return removed
 

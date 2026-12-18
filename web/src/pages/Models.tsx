@@ -82,7 +82,12 @@ export default function Models({ state }: { state: StateInfo }) {
 
   async function setting(n: NameRow, patch: Record<string, any>) {
     try {
-      await api(`/api/models/${encodeURIComponent(n.name)}/settings`, { method: "PUT", body: { ...n.settings, ...patch } });
+      const base = {
+        load_on_demand: !!n.settings?.load_on_demand,
+        sampling_policy_openai: n.settings?.sampling_policy_openai ?? "reject",
+        sampling_policy_anthropic: n.settings?.sampling_policy_anthropic ?? "clamp",
+      };
+      await api(`/api/models/${encodeURIComponent(n.name)}/settings`, { method: "PUT", body: { ...base, ...patch } });
       reload();
     } catch (e) {
       setMsg((e as Error).message);
