@@ -49,7 +49,7 @@ class Core:
     def inventory(self) -> Inventory:
         if self._inventory is None:
             s = self.settings
-            inv = fake_inventory(s.fake_cards, s.fake_links) if s.fake else detect_inventory()
+            inv = fake_inventory(s.fake_cards, s.fake_links) if s.fake else detect_inventory(card_links=s.card_links)
             self._inventory = apply_override(inv, self.db.get_meta("inventory_override"))
         return self._inventory
 
@@ -66,7 +66,9 @@ class Core:
         app.include_router(plugins_api.router)
 
     async def start(self) -> None:
-        log.info("moatgate started (fake=%s, %d plugin(s))", self.settings.fake, len(self.registry.plugins))
+        reconciled = self.downloads.reconcile()
+        log.info("moatgate started (fake=%s, %d plugin(s), %d model weight dir(s) reconciled)",
+                 self.settings.fake, len(self.registry.plugins), reconciled)
         import asyncio
         asyncio.get_running_loop().run_in_executor(None, self.store.refresh)  # verify the index in the background
         await self.updater.start()

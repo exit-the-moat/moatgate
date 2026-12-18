@@ -1,12 +1,10 @@
-# Moatgate status: Updated 11 Dec 2026
+# Moatgate status: Updated 18 Dec 2026
 
-**Phase 1b core + Web UI + 11 model plugins (fake mode, local only; publishing only after a video).**
-Repos in sync locally (`exit-the-moat/moatgate`, `moatgate-index`, and 11 `moatgate-plugin-*` repos; key backup in
-`moatgate-keys`). Whisper also runs for real on CPU. No card work was done in Moatgate core yet (card ports live
-in `ExitTheMoat-github` and `ExitTheMoatChannel` research logs until phase 1a).
+**Phase 1b core + Web UI + 13 model plugins (Moatgate Personal Use License v1.0; local only; publishing only after a video).**
+Repos in sync locally (`exit-the-moat/moatgate`, `moatgate-index`, and 13 `moatgate-plugin-*` repos; key backup in
+`moatgate-keys`). Whisper also runs for real on CPU.
 
-**Explicitly excluded:** **MiniMax H3** is intentionally NOT included in Moatgate (`ExitTheMoatChannel/CLAUDE.md`:
-H3 never goes into Moatgate or any hosted service without flow-down terms and explicit maintainer OK).
+**MiniMax plugins (`minimax-h3`, `minimax-h3-image`, `minimax-music3`):** Included as local runner + quantization-tooling plugins only. Moatgate never hosts or redistributes any weights (original or quantized); users accept the upstream MiniMax licence on their own responsibility and download directly from Hugging Face via the one-click **Accept, download & quantize** workflow.
 
 ## Dec 2026 improvements
 

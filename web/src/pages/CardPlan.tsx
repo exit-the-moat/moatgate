@@ -70,6 +70,8 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   const tel = usePoll<{ cards: { index: number; temp_c: number | null; power_w: number | null; busy: boolean }[]; prefix_routing?: { hits: number; misses: number; hit_rate: number } }>("/api/telemetry", 4000);
   const models = usePoll<{ names: { plugin: string; weights_ready: boolean }[] }>("/api/models", 5000);
   const [draft, setDraft] = useState<Plan>(() => state.current_plan ?? state.last_plan ?? { name: "unsaved plan", assignments: [] });
+  const [dirty, setDirty] = useState(false);
+  const [showAllSuggested, setShowAllSuggested] = useState(false);
   const [presetId, setPresetId] = useState<string | null>(draft.id ?? null);
   const [selected, setSelected] = useState<string | null>(null);
   const [modFilter, setModFilter] = useState<string>("all");
@@ -77,6 +79,24 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   const [validation, setValidation] = useState<Validation | null>(null);
   const [msg, setMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Immediately refresh /api/state when navigating back to CardPlan (e.g. from #/switch/<id>).
+  useEffect(() => {
+    reload();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Re-hydrate draft from active/saved plan when state updates and the user has not made local edits.
+  const activePlanKey = JSON.stringify(state.current_plan ?? state.last_plan ?? null);
+  useEffect(() => {
+    if (dirty) return;
+    const src = state.current_plan ?? state.last_plan;
+    if (src) {
+      setDraft(JSON.parse(JSON.stringify(src)));
+      setPresetId(src.id ?? null);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activePlanKey, dirty]);
 
   const pluginById = useMemo(() => Object.fromEntries(plugins.map((p) => [p.id, p])), [plugins]);
   const weightsReady = (pid: string) => {
@@ -120,6 +140,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     const taken = new Set(a.cards);
     const rest = draft.assignments.filter((x) => !x.cards.some((c) => taken.has(c)) && !(a!.cards.length === 0 && x.plugin === pid && x.cards.length === 0));
     setDraft({ ...draft, assignments: [...rest, a] });
+    setDirty(true);
     setPresetId(null);
     setSelected(null);
   }
@@ -139,11 +160,13 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     const taken = new Set(cards);
     const rest = draft.assignments.filter((x) => x !== a && !x.cards.some((c) => taken.has(c)));
     setDraft({ ...draft, assignments: [...rest, { ...a, topology: name, cards }] });
+    setDirty(true);
     setPresetId(null);
   }
 
   function remove(a: Assignment) {
     setDraft({ ...draft, assignments: draft.assignments.filter((x) => x !== a) });
+    setDirty(true);
     setPresetId(null);
   }
 
@@ -152,6 +175,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     setMsg(null);
     try {
       const sw = await api<{ id: string }>("/api/apply", { body: draft });
+      setDirty(false);
       reload();
       go("switch/" + sw.id);
     } catch (e) {
@@ -206,6 +230,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
       name: `${targetPlugin.display_name} (${usable.length}x${leaveOneFree && enabled.length >= 2 ? ", 1 free" : ""})`,
       assignments: usable.map((c) => ({ plugin: targetPlugin.id, topology: t1.name, cards: [c] })),
     });
+    setDirty(true);
     setPresetId(null);
   }
 
@@ -327,6 +352,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
             className={`chip ${presetId === p.id ? "on" : ""}`}
             onClick={() => {
               setDraft(JSON.parse(JSON.stringify(p)));
+              setDirty(true);
               setPresetId(p.id ?? null);
             }}
           >
@@ -337,6 +363,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
           className="chip dashed"
           onClick={() => {
             setDraft({ name: "unsaved plan", assignments: [] });
+            setDirty(true);
             setPresetId(null);
           }}
         >
@@ -355,25 +382,39 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
         </button>
       </section>
 
-      {(suggested.data?.data ?? []).length > 0 && (
-        <section aria-label="Suggested presets" className="row">
-          <span className="small muted">Suggested</span>
-          {suggested.data!.data.map((sp) => (
-            <button
-              key={sp.id}
-              className="chip"
-              title={sp.description}
-              onClick={() => {
-                setDraft({ name: sp.name, assignments: sp.assignments });
-                setPresetId(null);
-              }}
-            >
-              {sp.name}
-              {!sp.weights_ok && <span className="tiny amber" style={{ marginLeft: 6 }}>needs weights</span>}
-            </button>
-          ))}
-        </section>
-      )}
+      {(suggested.data?.data ?? []).length > 0 && (() => {
+        const allSug = suggested.data!.data;
+        const readySug = allSug.filter((sp) => sp.weights_ok);
+        const prioritized = [...readySug, ...allSug.filter((sp) => !sp.weights_ok)];
+        const compactLimit = 6;
+        const visibleSug = showAllSuggested ? prioritized : (readySug.length > 0 ? readySug : prioritized).slice(0, compactLimit);
+        const hiddenCount = prioritized.length - visibleSug.length;
+        return (
+          <section aria-label="Suggested presets" className="row">
+            <span className="small muted">Suggested</span>
+            {visibleSug.map((sp) => (
+              <button
+                key={sp.id}
+                className="chip"
+                title={sp.description}
+                onClick={() => {
+                  setDraft({ name: sp.name, assignments: sp.assignments });
+                  setDirty(true);
+                  setPresetId(null);
+                }}
+              >
+                {sp.name}
+                {!sp.weights_ok && <span className="tiny amber" style={{ marginLeft: 6 }}>needs weights</span>}
+              </button>
+            ))}
+            {(hiddenCount > 0 || showAllSuggested) && prioritized.length > compactLimit && (
+              <button className="chip dashed" onClick={() => setShowAllSuggested((v) => !v)}>
+                {showAllSuggested ? "Show fewer" : `Show all ${prioritized.length} presets`}
+              </button>
+            )}
+          </section>
+        );
+      })()}
 
       {tel.data?.prefix_routing && (tel.data.prefix_routing.hits + tel.data.prefix_routing.misses > 0) && (
         <div className="note info">

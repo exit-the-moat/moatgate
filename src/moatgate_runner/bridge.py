@@ -229,14 +229,39 @@ class CliJobAdapter:
         self.warmup_fn = warmup_fn
         self._lock = asyncio.Lock()
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self.runner.on_shutdown(self.terminate_active)
         self.runner.on_close(self.terminate_active)
 
-    def terminate_active(self) -> None:
-        for p in list(self._active_procs.values()):
+    @staticmethod
+    def _signal_proc(p: asyncio.subprocess.Process, sig: int) -> None:
+        if p.returncode is not None:
+            return
+        if os.name == "posix":
             try:
-                p.terminate()
+                os.killpg(p.pid, sig)
+                return
             except ProcessLookupError:
+                return
+            except OSError:
                 pass
+        try:
+            if sig == getattr(signal, "SIGKILL", 9):
+                p.kill()
+            else:
+                p.terminate()
+        except ProcessLookupError:
+            pass
+
+    def terminate_active(self) -> None:
+        for jid, p in list(self._active_procs.items()):
+            self.runner._cancelled_jobs.add(jid)
+            self._signal_proc(p, signal.SIGTERM)
+            if p.returncode is None:
+                def _escalate(proc=p):
+                    time.sleep(5.0)
+                    if proc.returncode is None:
+                        self._signal_proc(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+                threading.Thread(target=_escalate, daemon=True).start()
 
     def load(self, r: Runner) -> None:
         cmd = _resolve_command(self.cmd_env_var, self.script_candidates)
@@ -272,16 +297,23 @@ class CliJobAdapter:
                 })
                 args = [*cmd, "--request", str(req_file), "--output", str(out_file)]
                 self.runner.job_step(jid, 1, 4, "running card inference")
+                sub_kw: dict[str, Any] = {}
+                if os.name == "posix":
+                    sub_kw["start_new_session"] = True
                 proc = await asyncio.create_subprocess_exec(
-                    *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+                    *args, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, **sub_kw,
                 )
                 self._active_procs[jid] = proc
                 try:
                     assert proc.stdout is not None
                     while True:
-                        if self.runner.job_cancelled(jid):
-                            proc.terminate()
-                            await proc.wait()
+                        if self.runner.job_cancelled(jid) or self.runner._shutting_down:
+                            self._signal_proc(proc, signal.SIGTERM)
+                            try:
+                                await asyncio.wait_for(proc.wait(), timeout=5.0)
+                            except asyncio.TimeoutError:
+                                self._signal_proc(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+                                await proc.wait()
                             raise asyncio.CancelledError("cancelled by Moatgate")
                         try:
                             line_b = await asyncio.wait_for(proc.stdout.readline(), timeout=0.3)

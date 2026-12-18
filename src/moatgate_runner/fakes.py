@@ -47,14 +47,22 @@ def fake_load(r: Runner, open_s: float = 1.0, load_s: float = 2.0, warm_s: float
     cache = Path(os.environ.get("MOATGATE_CACHE_DIR", ".")) if os.environ.get("MOATGATE_CACHE_DIR") else None
     r.phase("opening", 0.02, f"opening cards {env_cards() or 'none (CPU)'}")
     fake_sleep(open_s)
+    fail_load = os.environ.get("MOATGATE_FAKE_FAIL_LOAD", "").strip()
+    if fail_load:
+        r.fail(f"fake load error: {fail_load}")
+        os._exit(2)
     fails = int(os.environ.get("MOATGATE_FAKE_FAIL_OPEN", "0"))
-    if fails and cache is not None:
+    fail_fabric = int(os.environ.get("MOATGATE_FAKE_FAIL_FABRIC", "0"))
+    if (fails or fail_fabric) and cache is not None:
         cache.mkdir(parents=True, exist_ok=True)
         counter = cache / ".fake_fail_count"
         n = int(counter.read_text()) if counter.exists() else 0
-        if n < fails:
+        if n < (fails or fail_fabric):
             counter.write_text(str(n + 1))
-            r.log("Timed out while waiting for active ethernet core (fake failure injected)")
+            if fail_fabric:
+                r.log("tt::tt_metal::FabricFirmwareInitializer::wait_for_fabric_router_sync(unsigned int) const")
+            else:
+                r.log("Timed out while waiting for active ethernet core (fake failure injected)")
             os._exit(3)  # a failed open never reaches a clean close
     if cache is not None and not (cache / ".fake_cache_built").exists():
         steps = 5

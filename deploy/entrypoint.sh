@@ -11,8 +11,11 @@ for d in models/hf cache plugins runtimes index control backups outputs/images o
 done
 chmod 700 "$DATA/secrets"
 if [ "$(id -u)" = "0" ]; then
+  # Only recursively chown writable state directories; NEVER recursively chown $DATA/models
+  # (bind-mounted HF weight stores can hold 600+ GB / 1,400+ files and must not be mutated or delayed on boot).
   chown -R moatgate:moatgate "$DATA/db" "$DATA/secrets" "$DATA/logs" "$DATA/index" "$DATA/backups" "$DATA/outputs" \
-    "$DATA/voices" "$DATA/plugins" "$DATA/cache" "$DATA/runtimes" "$DATA/models" "$DATA/licences" 2>/dev/null || true
+    "$DATA/voices" "$DATA/plugins" "$DATA/cache" "$DATA/runtimes" "$DATA/licences" 2>/dev/null || true
+  chown moatgate:moatgate "$DATA/models" "$DATA/models/hf" 2>/dev/null || true
   # control/ is shared with the host helper (root on the host): group-writable for moatgate.
   chown root:moatgate "$DATA/control" && chmod 2775 "$DATA/control"
   groups=""
@@ -21,6 +24,16 @@ if [ "$(id -u)" = "0" ]; then
     gid="$(stat -c %g "$dev")"
     case ",$groups," in *",$gid,"*) ;; *) groups="${groups:+$groups,}$gid";; esac
   done
-  exec setpriv --reuid=moatgate --regid=moatgate --init-groups ${groups:+--groups "$groups"} -- "$@"
+  export HOME="$DATA"
+  export XDG_CONFIG_HOME="$DATA/cache/config"
+  export XDG_CACHE_HOME="$DATA/cache"
+  export MPLCONFIGDIR="$DATA/cache/matplotlib"
+  mkdir -p "$XDG_CONFIG_HOME" "$MPLCONFIGDIR"
+  chown -R moatgate:moatgate "$XDG_CONFIG_HOME" "$MPLCONFIGDIR" 2>/dev/null || true
+  if [ -n "$groups" ]; then
+    exec setpriv --reuid=moatgate --regid=moatgate --groups "$(id -g moatgate),$groups" -- "$@"
+  else
+    exec setpriv --reuid=moatgate --regid=moatgate --init-groups -- "$@"
+  fi
 fi
 exec "$@"

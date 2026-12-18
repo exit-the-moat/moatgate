@@ -28,6 +28,7 @@ class Card:
     firmware: str | None = None
     temp_c: float | None = None
     enabled: bool = True
+    device_node: str | None = None
 
 
 @dataclass
@@ -89,16 +90,35 @@ class Inventory:
         return d
 
 
-def _parse_links(spec: str, n: int) -> list[Link]:
-    if spec == "auto":
-        pairs = {1: [], 2: [(0, 1)], 4: [(0, 1), (2, 3)]}.get(n, [(i, i + 1) for i in range(0, n - 1, 2)])
-    elif spec == "ring":
-        pairs = [(0, 1)] if n == 2 else ([(i, (i + 1) % n) for i in range(n)] if n >= 3 else [])
-    elif spec in ("", "none"):
+def _parse_links(spec: str, n: int, card_ids: list[int] | None = None) -> list[Link]:
+    ids = list(card_ids) if card_ids is not None else list(range(n))
+    spec_norm = spec.strip().lower()
+    if spec_norm == "auto":
+        if n == 1:
+            pairs = []
+        elif n == 2:
+            pairs = [(ids[0], ids[1])]
+        elif n == 4:
+            pairs = [(ids[0], ids[1]), (ids[2], ids[3])]
+        else:
+            pairs = [(ids[i], ids[i + 1]) for i in range(0, len(ids) - 1, 2)]
+    elif spec_norm in ("pair", "pairs"):
+        pairs = [(ids[i], ids[i + 1]) for i in range(0, len(ids) - 1, 2)]
+    elif spec_norm == "ring":
+        pairs = [(ids[0], ids[1])] if len(ids) == 2 else (
+            [(ids[i], ids[(i + 1) % len(ids)]) for i in range(len(ids))] if len(ids) >= 3 else []
+        )
+    elif spec_norm in ("", "none"):
         pairs = []
     else:
-        pairs = [tuple(int(x) for x in p.split("-")) for p in spec.split(",") if p.strip()]
-    return [Link(a, b, channels=4 if n == 2 else None) for a, b in pairs]
+        pairs = []
+        for p in spec.split(","):
+            tok = p.strip()
+            if not tok or "-" not in tok:
+                continue
+            a_s, b_s = tok.split("-", 1)
+            pairs.append((int(a_s.strip()), int(b_s.strip())))
+    return [Link(a, b, channels=4 if len(ids) == 2 else None) for a, b in pairs]
 
 
 def fake_inventory(n_cards: int, links: str = "auto") -> Inventory:
@@ -208,8 +228,12 @@ def _parse_ttsmi_snapshot(raw: str) -> tuple[list[Card], list[Link], str | None]
     return cards, links, None
 
 
-def detect_inventory() -> Inventory:
-    """Real hardware: read ``tt-smi -s`` JSON + hwmon sensors when available, falling back to /dev/tenstorrent."""
+def detect_inventory(card_links: str | None = None) -> Inventory:
+    """Real hardware: read ``tt-smi -s`` JSON + hwmon sensors when available, falling back to /dev/tenstorrent.
+
+    ``MOATGATE_CARD_LINKS`` (or ``card_links`` arg) supplies the Ethernet link topology (e.g. ``ring``, ``pair``,
+    ``0-1,1-2``) when ``tt-smi -s`` omits physical QSFP-DD links on Blackhole.
+    """
     import subprocess
     ram = host_ram_gb()
     cards: list[Card] = []
@@ -217,6 +241,9 @@ def detect_inventory() -> Inventory:
     warnings: list[str] = []
     source = "detected"
     has_dev = os.path.isdir("/dev/tenstorrent")
+    dev_nodes = sorted(
+        (int(name) for name in os.listdir("/dev/tenstorrent") if name.isdigit())
+    ) if has_dev else []
     ttsmi = shutil.which("tt-smi")
     if has_dev and ttsmi:
         try:
@@ -229,16 +256,26 @@ def detect_inventory() -> Inventory:
         except Exception as e:  # noqa: BLE001
             warnings.append(f"tt-smi -s failed ({type(e).__name__}); falling back to /dev/tenstorrent")
     if not cards and has_dev:
-        for name in sorted(os.listdir("/dev/tenstorrent")):
-            if name.isdigit():
-                cards.append(Card(index=int(name), board="unknown", dram_usable_gb=None))
+        for idx, dev_id in enumerate(dev_nodes):
+            cards.append(Card(index=idx, board="unknown", dram_usable_gb=None,
+                              device_node=f"/dev/tenstorrent/{dev_id}"))
         warnings.append("card details and links not read from tt-smi; links assumed absent")
+    elif cards and len(dev_nodes) == len(cards):
+        for c, dev_id in zip(cards, dev_nodes):
+            c.device_node = f"/dev/tenstorrent/{dev_id}"
     elif not cards and not ttsmi:
         warnings.append("no /dev/tenstorrent and no tt-smi: no cards detected")
     hwmon = _read_hwmon_sensors()
     for c, hm in zip(cards, hwmon):
         if c.temp_c is None and "temp_c" in hm:
             c.temp_c = hm["temp_c"]
+    link_spec = (card_links if card_links is not None else os.environ.get("MOATGATE_CARD_LINKS", "")).strip()
+    if link_spec and len(cards) >= 2:
+        try:
+            links = _parse_links(link_spec, len(cards), [c.index for c in cards])
+            source += f" + MOATGATE_CARD_LINKS={link_spec}"
+        except ValueError:
+            warnings.append(f"ignored invalid MOATGATE_CARD_LINKS={link_spec!r}")
     return Inventory(cards=cards, links=links, host_cpu_threads=os.cpu_count() or 1, host_ram_gb=ram,
                      source=source, warnings=warnings)
 

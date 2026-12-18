@@ -97,7 +97,7 @@ export default function System({ state }: { state: StateInfo }) {
                   <span className="tiny muted">
                     Swap: {h.swap_used_gb} / {h.swap_total_gb} GB · Hugepages:{" "}
                     {h.hugepages_1g_total != null && h.hugepages_1g_total > 0
-                      ? `${h.hugepages_1g_free ?? "?"}/${h.hugepages_1g_total} × 1G`
+                      ? `${h.hugepages_1g_total} × 1G (${h.hugepages_1g_free ?? "?"} free)`
                       : h.hugetlb_gb != null && h.hugetlb_gb > 0
                         ? `${h.hugetlb_gb} GB`
                         : `${h.hugepages_free ?? "n/a"}/${h.hugepages_total ?? "n/a"}`}
@@ -106,7 +106,12 @@ export default function System({ state }: { state: StateInfo }) {
                 <div className="tile grow">
                   <strong>Disk ({h.disk.path})</strong>
                   <span className="small">{h.disk.used_gb} / {h.disk.total_gb} GB ({h.disk.pct_used}%)</span>
-                  <span className="tiny muted">{h.disk.free_gb} GB free</span>
+                  <span className="tiny muted">
+                    {h.disk.free_gb} GB free
+                    {h.models_disk && h.models_disk.total_gb !== h.disk.total_gb
+                      ? ` · Models vol: ${h.models_disk.used_gb}/${h.models_disk.total_gb} GB`
+                      : ""}
+                  </span>
                 </div>
               </div>
               <div className="row small muted">

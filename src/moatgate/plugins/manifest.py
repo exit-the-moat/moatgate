@@ -54,7 +54,11 @@ class Runtime(_M):
     close_marker: str = "MOATGATE_CLOSED"     # regex; printed after a clean device close
     ready_marker: str | None = None             # regex; optional, /ready is the authority
     open_failure: list[str] = Field(default_factory=lambda: [
-        r"Timed out while waiting for active ethernet core", r"(?i)failed to open device"])
+        r"Timed out while waiting for active ethernet core",
+        r"wait_for_fabric_router_sync",
+        r"(?i)fabric\s+router\s+sync",
+        r"(?i)failed to open device",
+    ])
     phases: list[Phase] = Field(default_factory=list)
 
 
@@ -91,6 +95,15 @@ class Topology(_M):
         return self
 
 
+class QuantizeSpec(_M):
+    entry: list[str]                            # local conversion/quantize command (cwd = plugin dir)
+    label: str = "Local quantization"
+    format: str = "bf4"
+    cache_subdir: str | None = None             # subdir under /data/cache/<plugin_id>/
+    keep_raw: bool = True                       # keep raw HF files after quantizing (False = prune optional)
+    notes: str | None = None
+
+
 class ModelWeights(_M):
     repo: str
     revision: str = "main"
@@ -99,6 +112,7 @@ class ModelWeights(_M):
     licence: str = "see model card"
     allow_patterns: list[str] | None = None
     gated: bool = False
+    quantize: QuantizeSpec | None = None
 
 
 class Licence(_M):
@@ -112,7 +126,10 @@ class Licence(_M):
 
     @property
     def hosted_service(self) -> str:
-        if any("hosted" in r.lower() for r in self.restrictions):
+        # Match actual hosted-service operator restrictions (e.g. "No hosted TTS service for others"),
+        # avoiding false positives on disclaimers like "zero weights are hosted or redistributed".
+        if any(re.search(r"\b(?:no\s+hosted|hosted[\s-]+(?:service|tts|stt|llm|ai|api|inference|for\s+others))", r, re.I)
+               for r in self.restrictions):
             return "notice"
         if self.osi or self.spdx.startswith(("Apache-", "MIT", "BSD-", "MPL-")):
             return "open"

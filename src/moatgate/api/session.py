@@ -115,6 +115,7 @@ def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin
     import fnmatch
     allowed_models = scopes.get("models")
     allowed_mods = scopes.get("modalities")
+    unacked = []
     for pl in sorted(core.registry.plugins.values(), key=lambda x: x.id):
         if pl.manifest.licence.hosted_service != "notice":
             continue
@@ -127,12 +128,17 @@ def _check_hosted_service_guardrail(request: Request, target_owner: str = "admin
         row = core.db.one("SELECT only_me, operator_terms_accepted FROM licence_notices WHERE plugin_id=?", (pl.id,))
         if row and row["operator_terms_accepted"]:
             continue
+        unacked.append(pl)
+    if unacked:
+        first = unacked[0]
+        ids = [p.id for p in unacked]
+        names = ", ".join(p.manifest.display_name for p in unacked)
         raise APIError(
             428,
             "precondition_required",
-            f"{pl.manifest.display_name} carries a hosted-service notice: review and accept operator terms before "
-            f"sharing with other users or non-admin API keys (POST /api/licences/{pl.id}/acknowledge).",
-            extra={"plugin": pl.id, "licence": pl.manifest.licence.model_dump()},
+            f"{names} carry a hosted-service notice: review and accept operator terms before "
+            f"sharing with other users or non-admin API keys (POST /api/licences/{first.id}/acknowledge).",
+            extra={"plugin": first.id, "plugins": ids, "licence": first.manifest.licence.model_dump()},
         )
 
 

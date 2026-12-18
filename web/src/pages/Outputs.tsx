@@ -36,7 +36,7 @@ export default function Outputs() {
       <header className="page-head">
         <div>
           <h1>Outputs gallery</h1>
-          <p className="sub">Generated images, edits, videos, and music saved on disk with embedded PNG/WAV provenance and `.meta.json` sidecars.</p>
+          <p className="sub">Generated images, edits, videos, and music saved on disk with embedded PNG/WAV provenance and <code>.meta.json</code> sidecars.</p>
         </div>
         <div className="row">
           {([["all", "All"], ["image", "Images"], ["image_edit", "Edits"], ["video", "Videos"], ["music", "Music"]] as const).map(([k, lbl]) => (
@@ -52,7 +52,7 @@ export default function Outputs() {
 
       {list.length === 0 ? (
         <div className="panel">
-          <p className="muted">No saved outputs yet. Generate images, video clips, or music tracks from the Playground or `/v1/*` API.</p>
+          <p className="muted">No saved outputs yet. Generate images, video clips, or music tracks from the Playground or <code>/v1/*</code> API.</p>
         </div>
       ) : (
         <div className="row" style={{ alignItems: "stretch" }}>

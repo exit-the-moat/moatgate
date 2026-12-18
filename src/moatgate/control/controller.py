@@ -276,8 +276,17 @@ class Controller:
         results = await self._start_all(sw, new, inv)
         failed = [i for i, ok in results if not ok]
         if failed or sw.cancel_requested:
-            why = "cancelled" if sw.cancel_requested and not failed else \
-                f"{', '.join(i.key for i in failed)} did not come up after a reset and one retry"
+            if sw.cancel_requested and not failed:
+                why = "cancelled"
+            else:
+                parts = []
+                for i in failed:
+                    if i.reset_retried:
+                        parts.append(f"{i.key} did not come up after a reset and one retry")
+                    else:
+                        reason = i.fail_reason or "startup failed"
+                        parts.append(f"{i.key} did not come up ({reason}; no reset/retry)")
+                why = "; ".join(parts)
             return await self._fail_and_rollback(sw, stopped, new, why, cancelled=sw.cancel_requested)
         sw.step("load", "done")
         sw.step("warmup", "done")
@@ -330,8 +339,11 @@ class Controller:
 
     async def _bring_up(self, sw: Switch, inst: Instance, inv: Inventory) -> bool:
         it = sw.item(inst.key)
+        inst.reset_retried = False
+        inst.fail_reason = ""
         for attempt in (1, 2):
             if sw.cancel_requested:
+                inst.fail_reason = "cancelled"
                 return False
             self.sup.start(inst)
             it.update(state="starting", detail=f"attempt {attempt}")
@@ -356,23 +368,31 @@ class Controller:
                 return True
             tail = " | ".join(list(inst.tail)[-3:])
             if inst.alive():
-                await self.sup.stop(inst, timeout=10)
+                await self.sup.stop(inst, timeout_s=10)
             if res == "open_failure" and attempt == 1 and inst.cards:
                 group = sorted({g for c in inst.cards for g in inv.reset_group(c)})
                 others = [k for k, i in self.actual.items() if set(i.cards) & set(group)]
                 if others:
+                    inst.fail_reason = f"device open failed; reset of {group} skipped because {others} active"
                     sw.say(f"{inst.key}: device open failed, but a reset of {group} would stop {others}; not retried")
                     break
                 sw.say(f"{inst.key}: known device-open failure ({tail[-160:]}); reset cards {group}, retry once")
                 ok, out = await self.sup.reset(group)
                 sw.say(f"reset {'ok' if ok else 'FAILED'}")
                 if not ok:
+                    inst.fail_reason = f"device open failed and card reset of {group} failed"
                     break
+                inst.reset_retried = True
                 continue
+            inst.fail_reason = f"{res}: {tail[-160:]}" if tail else res
             sw.say(f"{inst.key} failed ({res}): {tail[-200:]}")
             break
         inst.state = "failed"
-        it.update(state="failed", detail="did not come up; host soft reboot may be needed if a reset doesn't help")
+        it.update(
+            state="failed",
+            detail=("did not come up after a reset and one retry; host soft reboot may be needed"
+                    if inst.reset_retried else f"did not come up ({inst.fail_reason or 'failed'})"),
+        )
         return False
 
     async def _fail_and_rollback(self, sw: Switch, stopped: list[tuple[Instance, bool]], new: list[Instance],

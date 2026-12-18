@@ -83,4 +83,4 @@ families; `store/` downloads, index, fetch, fit, plugin store, updater; `api/` m
 `src/moatgate_runner/` (the helper library plugin adapters use, plus generic fake runners), `web/` (React UI),
 `deploy/` (Dockerfile entrypoint, compose, Quadlet, install script, host helper), `docs/`.
 
-Licence: Apache-2.0. Third-party licences of image contents go under `/licenses` in the image.
+Licence: Free for personal, non-commercial use only; commercial, organizational, or hosted use requires a separate licence (contact us via [moatgate.app](https://moatgate.app) or the GitHub repo — see [LICENSE](LICENSE)). Third-party licences of image contents go under `/licenses` in the image.

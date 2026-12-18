@@ -51,6 +51,8 @@ class Settings:
     fake_cards: int = 2
     fake_links: str = "auto"
     fake_speed: float = 1.0
+    # Real mode: optional Ethernet/QSFP link topology override when tt-smi -s omits links (e.g. ring, pair, 0-1,1-2).
+    card_links: str = ""
     # Plugin index (and the release list the updater reads from it): one or more local folders or file:// /
     # https:// URLs holding index.json + index.json.minisig, comma-separated, tried in order. Empty = the defaults.
     index_url: str = ""
@@ -146,6 +148,7 @@ def load_settings(**overrides) -> Settings:
         fake_cards=int(env.get("MOATGATE_FAKE_CARDS", "2")),
         fake_links=env.get("MOATGATE_FAKE_LINKS", "auto"),
         fake_speed=float(env.get("MOATGATE_FAKE_SPEED", "1.0")),
+        card_links=env.get("MOATGATE_CARD_LINKS", "").strip(),
         index_url=env.get("MOATGATE_INDEX_URL", ""),
         index_pubkeys=_paths("MOATGATE_INDEX_PUBKEYS", ""),
         drain_timeout_s=float(env.get("MOATGATE_DRAIN_TIMEOUT", "60")),

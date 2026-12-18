@@ -262,14 +262,19 @@ async def models(request: Request, p: Principal = Depends(require_admin)):
                           "weights_ready": any(c.downloads.weights_ready(pl.id, t.name)[0]
                                                for t in pl.manifest.topologies_serving(n))})
     return {"weights": c.downloads.declared(), "names": names, "hf_token_set": c.downloads.token_set(),
-            "disk": _disk(c.settings.data_dir)}
+            "disk": _disk(c.settings.models_dir)}
 
 
 def _disk(path) -> dict:
     import shutil
+    from pathlib import Path
     try:
-        u = shutil.disk_usage(path)
-        return {"total": u.total, "used": u.used, "free": u.free, "warn": u.used / u.total > 0.85}
+        p = Path(path)
+        while not p.exists() and p.parent != p:
+            p = p.parent
+        p = p.resolve()
+        u = shutil.disk_usage(p)
+        return {"total": u.total, "used": u.used, "free": u.free, "warn": u.used / u.total > 0.85, "path": str(p)}
     except OSError:
         return {}
 
@@ -283,6 +288,11 @@ class DownloadBody(BaseModel):
 @router.post("/downloads", status_code=202)
 async def start_download(body: DownloadBody, request: Request, p: Principal = Depends(require_admin)):
     return await core(request).downloads.start(body.repo, body.revision, body.accept_licence, p.name)
+
+
+@router.post("/downloads/quantize", status_code=202)
+async def quantize_download(body: DownloadBody, request: Request, p: Principal = Depends(require_admin)):
+    return await core(request).downloads.quantize(body.repo, body.revision, p.name)
 
 
 @router.post("/downloads/cancel")

@@ -7,7 +7,7 @@ name = "moatgate"
 version = "0.1.0.dev0"
 description = "One container with a web UI that runs AI workloads on Tenstorrent cards (OpenAI- and Messages-API-compatible)."
 readme = "README.md"
-license = "Apache-2.0"
+license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = [
   "fastapi>=0.110",

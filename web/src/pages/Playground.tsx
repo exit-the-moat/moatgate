@@ -8,7 +8,7 @@ interface Msg {
   role: "user" | "assistant";
   content: string;
   thinking?: string;
-  stats?: { ttft: number; tokens: number; seconds: number; prompt?: number };
+  stats?: { ttft: number; tokens: number; completionTokens?: number; seconds: number; prompt?: number };
 }
 
 function modelsOf(state: StateInfo, modality: string) {
@@ -57,11 +57,20 @@ export default function Playground({ state }: { state: StateInfo }) {
 }
 
 function useAutoModel(models: ReturnType<typeof modelsOf>, value: string, setValue: (v: string) => void) {
+  const readyKey = models.filter((m) => m.ready).map((m) => m.name).join(",");
+  const prevReadyKey = useRef<string | null>(null);
   useEffect(() => {
-    if (models.length && (!value || !models.some((m) => m.name === value))) {
-      setValue(models[0].name);
+    if (!models.length) return;
+    const cur = models.find((m) => m.name === value);
+    const firstReady = models.find((m) => m.ready);
+    const readyChanged = prevReadyKey.current !== readyKey;
+    prevReadyKey.current = readyKey;
+    if (!cur) {
+      setValue(firstReady ? firstReady.name : models[0].name);
+    } else if (!cur.ready && firstReady && readyChanged) {
+      setValue(firstReady.name);
     }
-  }, [models, value, setValue]);
+  }, [models, value, readyKey, setValue]);
 }
 
 function ModelSelect({ models, value, onChange }: { models: ReturnType<typeof modelsOf>; value: string; onChange: (v: string) => void }) {
@@ -111,6 +120,7 @@ function Chat({ state }: { state: StateInfo }) {
     const t0 = performance.now();
     let first = 0;
     let tokens = 0;
+    let completionTokens: number | undefined;
     let content = "";
     let think = "";
     let prompt: number | undefined;
@@ -129,7 +139,10 @@ function Chat({ state }: { state: StateInfo }) {
         if (ev.data === "[DONE]") break;
         const chunk = JSON.parse(ev.data);
         if (chunk.error) throw new Error(chunk.error.message);
-        if (chunk.usage) prompt = chunk.usage.prompt_tokens;
+        if (chunk.usage) {
+          if (typeof chunk.usage.prompt_tokens === "number") prompt = chunk.usage.prompt_tokens;
+          if (typeof chunk.usage.completion_tokens === "number") completionTokens = chunk.usage.completion_tokens;
+        }
         const d = chunk.choices?.[0]?.delta ?? {};
         if (d.content || d.reasoning_content) {
           if (!first) first = performance.now();
@@ -140,7 +153,7 @@ function Chat({ state }: { state: StateInfo }) {
         }
       }
       const end = performance.now();
-      const finalMsgs: Msg[] = [...history, { role: "assistant", content, thinking: think, stats: { ttft: (first - t0) / 1000, tokens, seconds: (end - (first || end)) / 1000, prompt } }];
+      const finalMsgs: Msg[] = [...history, { role: "assistant", content, thinking: think, stats: { ttft: (first - t0) / 1000, tokens, completionTokens, seconds: (end - (first || end)) / 1000, prompt } }];
       setMsgs(finalMsgs);
       saveConv(finalMsgs);
     } catch (e) {
@@ -241,8 +254,19 @@ function Chat({ state }: { state: StateInfo }) {
                 {m.stats && (
                   <div className="stats">
                     <span>first token {m.stats.ttft.toFixed(2)} s</span>
-                    <span>decode {m.stats.seconds > 0 ? (m.stats.tokens / m.stats.seconds).toFixed(1) : "–"} chunks/s</span>
-                    <span>{m.stats.tokens} chunks</span>
+                    <span>
+                      decode{" "}
+                      {m.stats.seconds > 0
+                        ? m.stats.completionTokens != null
+                          ? `${(m.stats.completionTokens / m.stats.seconds).toFixed(1)} tok/s`
+                          : `${(m.stats.tokens / m.stats.seconds).toFixed(1)} chunks/s`
+                        : "–"}
+                    </span>
+                    <span>
+                      {m.stats.completionTokens != null
+                        ? `${m.stats.completionTokens} tokens`
+                        : `${m.stats.tokens} SSE chunks`}
+                    </span>
                     {tts && <button className="btn btn-small" onClick={() => readAloud(m.content)} aria-label="Read answer aloud">▶ read aloud · {tts.name}</button>}
                   </div>
                 )}
@@ -316,7 +340,7 @@ function Chat({ state }: { state: StateInfo }) {
               <div key={c.id} className="row" style={{ justifyContent: "space-between", flexWrap: "nowrap" }}>
                 <button
                   className={`btn btn-small grow ${convId === c.id ? "btn-primary" : ""}`}
-                  style={{ textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
+                  style={{ display: "block", textAlign: "left", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}
                   onClick={() => loadConv(c.id)}
                   title={`${c.title} (${c.message_count} msgs)`}
                 >
@@ -338,10 +362,17 @@ function Chat({ state }: { state: StateInfo }) {
           <dl className="kv">
             <dt>Prompt</dt><dd>{s?.prompt != null ? `${s.prompt} tokens` : "–"}</dd>
             <dt>First token</dt><dd>{s ? `${s.ttft.toFixed(2)} s` : "–"}</dd>
-            <dt>Decode</dt><dd>{s && s.seconds > 0 ? `${(s.tokens / s.seconds).toFixed(1)} chunks/s` : "–"}</dd>
+            <dt>Decode</dt>
+            <dd>
+              {s && s.seconds > 0
+                ? s.completionTokens != null
+                  ? `${(s.completionTokens / s.seconds).toFixed(1)} tok/s`
+                  : `${(s.tokens / s.seconds).toFixed(1)} chunks/s`
+                : "–"}
+            </dd>
             <dt>Context</dt><dd>{sel?.context ? `${sel.context.toLocaleString()} max` : "–"}</dd>
           </dl>
-          <p className="tiny muted">Measured in this browser, including network time. A streamed chunk is usually one token; the runner's own numbers are the reference.</p>
+          <p className="tiny muted">Measured in this browser, including network time. Shows tok/s when the runner reports token usage, or SSE chunks/s otherwise (speculative decode batches multiple tokens per chunk).</p>
         </div>
       </aside>
     </div>

@@ -36,6 +36,13 @@ from ..plugins.registry import Plugin
 log = logging.getLogger("moatgate.supervisor")
 FAKE_CLOSE_MARKER = "MOATGATE_CLOSED"
 GENERIC_FAKES = {"chat", "tts", "stt", "image", "video", "music"}
+# Built-in Blackhole / tt-metal device-open & fabric-sync failure patterns merged with every plugin's manifest patterns.
+BUILTIN_OPEN_FAILURE_PATTERNS = (
+    r"Timed out while waiting for active ethernet core",
+    r"wait_for_fabric_router_sync",
+    r"(?i)fabric\s+router\s+sync",
+    r"(?i)failed to open device",
+)
 
 
 def instance_key(plugin_id: str, topology: str, cards: list[int]) -> str:
@@ -78,6 +85,8 @@ class Instance:
     open_failure: bool = False
     cache_built: bool = False
     attempts: int = 0
+    reset_retried: bool = False
+    fail_reason: str = ""
     # admission control (gateway)
     accepting: bool = False
     inflight: int = 0
@@ -240,7 +249,7 @@ class Supervisor:
         rt = inst.plugin.manifest.runtime
         if re.search(rt.close_marker, line) or (self.settings.fake and FAKE_CLOSE_MARKER in line):
             inst.clean_close = True
-        if any(re.search(sig, line) for sig in rt.open_failure):
+        if any(re.search(sig, line) for sig in (*rt.open_failure, *BUILTIN_OPEN_FAILURE_PATTERNS)):
             inst.open_failure = True
         for ph in rt.phases:
             if re.search(ph.match, line):
@@ -321,7 +330,13 @@ class Supervisor:
                     await asyncio.wait_for(asyncio.to_thread(proc.wait), max(1.0, timeout_s - grace))
                 except asyncio.TimeoutError:
                     self._line(inst, f"[moatgate] no exit after {timeout_s:.0f} s: SIGKILL")
-                    proc.kill()
+                    if os.name == "posix":
+                        try:
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        except OSError:
+                            proc.kill()
+                    else:
+                        proc.kill()
                     await asyncio.to_thread(proc.wait)
         rt = getattr(inst, "_reader_thread", None)
         if rt is not None:

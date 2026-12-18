@@ -52,6 +52,8 @@ class Runner:
         self.state = {"phase": "starting", "progress": 0.0, "detail": "", "error": None}
         self.ready = threading.Event()
         self._close_hooks: list[Callable[[], None]] = []
+        self._shutdown_hooks: list[Callable[[], None]] = []
+        self._shutting_down = False
         self._closed = False
         self._server = None
         self.app = FastAPI(title=f"moatgate runner {name}", docs_url=None, redoc_url=None)
@@ -91,6 +93,12 @@ class Runner:
         @self.app.post("/shutdown")
         async def shutdown():
             self.log("shutdown requested")
+            self._shutting_down = True
+            for fn in list(self._shutdown_hooks):
+                try:
+                    fn()
+                except Exception:  # noqa: BLE001
+                    traceback.print_exc()
             if self._server is not None:
                 self._server.should_exit = True
             return {"ok": True}
@@ -147,6 +155,10 @@ class Runner:
 
     def on_close(self, fn: Callable[[], None]) -> None:
         self._close_hooks.append(fn)
+
+    def on_shutdown(self, fn: Callable[[], None]) -> None:
+        """Hooks called immediately on POST /shutdown (before uvicorn drains in-flight requests)."""
+        self._shutdown_hooks.append(fn)
 
     # ---- run ----
     def run(self, load: Callable[["Runner"], None] | None = None, *, exit_on_load_failure: bool = True) -> None:

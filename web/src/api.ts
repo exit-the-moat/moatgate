@@ -79,6 +79,7 @@ export interface Card {
   firmware: string | null;
   temp_c: number | null;
   enabled: boolean;
+  device_node?: string | null;
 }
 export interface Inventory {
   cards: Card[];
@@ -262,6 +263,7 @@ export interface HostHealth {
   hugepages_1g_free: number | null;
   hugetlb_gb: number | null;
   disk: { path: string; total_gb: number; used_gb: number; free_gb: number; pct_used: number };
+  models_disk?: { path: string; total_gb: number; used_gb: number; free_gb: number; pct_used: number };
   tenstorrent: { dev_present: boolean; device_nodes: string[]; cards_count: number; ttsmi_present: boolean };
   control_plane: { ready_instances: number; total_instances: number; active_jobs: number; telemetry_paused: boolean };
 }

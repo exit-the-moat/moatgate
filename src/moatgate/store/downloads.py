@@ -16,7 +16,10 @@ import fnmatch
 import hashlib
 import logging
 import os
+import re
 import shutil
+import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -57,14 +60,69 @@ class Downloads:
         return self.token_path.is_file() and self.token_path.stat().st_size > 0
 
     # ---- state ----
+    def _has_weights_on_disk(self, repo: str, revision: str) -> bool:
+        """Fast O(1)-ish check whether a pre-existing non-empty weight snapshot exists (or is symlinked) on disk."""
+        p = self.path(repo, revision)
+        try:
+            if not p.is_dir() or (p / ".partial").exists():
+                return False
+            with os.scandir(p) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".cache" or name.startswith("."):
+                        continue
+                    if entry.is_file(follow_symlinks=True):
+                        return True
+                    if entry.is_dir(follow_symlinks=True):
+                        try:
+                            with os.scandir(entry.path) as sub:
+                                if any(not s.name.startswith(".") for s in sub):
+                                    return True
+                        except OSError:
+                            continue
+        except OSError:
+            return False
+        return False
+
+    def reconcile(self) -> int:
+        """Discover pre-existing non-empty model snapshots under models_dir without forcing re-download.
+
+        Licence acceptance is tracked separately (in ``licence_acceptances``) so operators must still
+        confirm/accept the licence before loading, without re-downloading hundreds of GB.
+        """
+        found = 0
+        seen: set[str] = set()
+        for p in self.reg.plugins.values():
+            for w in p.manifest.models:
+                k = dl_key(w.repo, w.revision)
+                if k in seen:
+                    continue
+                seen.add(k)
+                if k in self._tasks and not self._tasks[k].done():
+                    continue
+                r = self.db.one("SELECT state FROM downloads WHERE key=?", (k,))
+                if r and r["state"] in ("downloading", "verifying", "quantizing", "downloaded"):
+                    continue
+                if self._has_weights_on_disk(w.repo, w.revision):
+                    self._set(w.repo, w.revision, "downloaded", 1.0, None)
+                    self._archive_licences(w.repo, w.revision, self.path(w.repo, w.revision))
+                    self.db.event("download.reconciled", {"repo": w.repo, "revision": w.revision})
+                    found += 1
+        return found
+
     def declared(self) -> list[dict]:
         """Every model an installed plugin declares, with plugin ids and download state."""
+        self.reconcile()
         out: dict[str, dict] = {}
         for p in self.reg.plugins.values():
             for w in p.manifest.models:
                 k = dl_key(w.repo, w.revision)
                 e = out.setdefault(k, {**w.model_dump(), "key": k, "plugins": [], "modality": p.manifest.modality,
-                                       "plugin_licence": p.manifest.licence.model_dump()})
+                                       "plugin_licence": p.manifest.licence.model_dump(),
+                                       "quantize_plugin": p.id if w.quantize else None})
+                if w.quantize and not e.get("quantize"):
+                    e["quantize"] = w.quantize.model_dump()
+                    e["quantize_plugin"] = p.id
                 e["plugins"].append(p.id)
         for k, e in out.items():
             e.update(self.state(e["repo"], e["revision"]))
@@ -74,11 +132,18 @@ class Downloads:
         return next((e for e in self.declared() if e["repo"] == repo and e["revision"] == revision), None)
 
     def state(self, repo: str, revision: str) -> dict:
-        r = self.db.one("SELECT * FROM downloads WHERE key=?", (dl_key(repo, revision),))
+        k = dl_key(repo, revision)
+        r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
+        if (not r or r["state"] in ("not_downloaded", "failed")) and k not in self._tasks:
+            if self._has_weights_on_disk(repo, revision):
+                self._set(repo, revision, "downloaded", 1.0, None)
+                r = self.db.one("SELECT * FROM downloads WHERE key=?", (k,))
         acc = self.db.one("SELECT principal, ts, licence FROM licence_acceptances WHERE repo=? AND revision=? "
                           "ORDER BY ts DESC LIMIT 1", (repo, revision))
+        st_name = r["state"] if r else "not_downloaded"
         return {
-            "state": r["state"] if r else "not_downloaded",
+            "state": st_name,
+            "on_disk": st_name == "downloaded" or self._has_weights_on_disk(repo, revision),
             "progress": r["progress"] if r else 0.0,
             "error": r["error"] if r else None,
             "licence_accepted": {"by": acc["principal"], "ts": acc["ts"], "licence": acc["licence"]} if acc else None,
@@ -114,8 +179,19 @@ class Downloads:
         if not e:
             raise APIError(404, "not_found_error", f"{repo}@{revision} is not declared by any installed plugin; "
                                                    "install a plugin that supports it first")
-        if e["state"] in ("downloading", "verifying", "downloaded"):
+        if e["state"] in ("downloading", "verifying", "quantizing"):
             return e
+        if e["state"] == "downloaded":
+            if e.get("licence_accepted"):
+                return e
+            if not accept_licence:
+                raise APIError(400, "invalid_request_error", f"accept the licence of {repo} ({e['licence']}) first",
+                               extra={"licence": e["licence"]})
+            self.db.execute("INSERT INTO licence_acceptances(repo,revision,licence,principal,ts) VALUES(?,?,?,?,?)",
+                            (repo, revision, e["licence"], principal, time.time()))
+            self.db.event("download.licence_accepted", {"repo": repo, "revision": revision, "licence": e["licence"],
+                                                        "reconciled": True}, principal)
+            return self.find_declared(repo, revision)
         if not accept_licence:
             raise APIError(400, "invalid_request_error", f"accept the licence of {repo} ({e['licence']}) first",
                            extra={"licence": e["licence"]})
@@ -129,12 +205,45 @@ class Downloads:
         self._tasks[k] = asyncio.create_task(self._run(repo, revision, e))
         return self.find_declared(repo, revision)
 
+    async def quantize(self, repo: str, revision: str, principal: str) -> dict:
+        """Run or re-run a plugin's local quantization step on already-downloaded HF weights."""
+        e = self.find_declared(repo, revision)
+        if not e:
+            raise APIError(404, "not_found_error", f"{repo}@{revision} is not declared by any installed plugin")
+        if not e.get("quantize"):
+            raise APIError(400, "invalid_request_error", f"{repo}@{revision} does not declare a local quantize step")
+        if e["state"] in ("downloading", "verifying", "quantizing"):
+            return e
+        if e["state"] != "downloaded" or not self.path(repo, revision).exists():
+            raise APIError(409, "invalid_request_error", f"download {repo}@{revision} from Hugging Face first")
+        self.db.event("download.quantize.start", {"repo": repo, "revision": revision}, principal)
+        self._set(repo, revision, "quantizing", 0.0)
+        k = dl_key(repo, revision)
+        self._tasks[k] = asyncio.create_task(self._run_quantize_only(repo, revision, e))
+        return self.find_declared(repo, revision)
+
+    async def _run_quantize_only(self, repo: str, revision: str, e: dict) -> None:
+        try:
+            await self._quantize(repo, revision, e)
+            self._set(repo, revision, "downloaded", 1.0)
+            self.db.event("download.quantized", {"repo": repo, "revision": revision})
+        except asyncio.CancelledError:
+            self._set(repo, revision, "downloaded", 1.0, "quantize cancelled")
+            raise
+        except Exception as ex:  # noqa: BLE001
+            log.exception("quantize %s failed", repo)
+            self._set(repo, revision, "failed", 0.0, f"quantize failed: {type(ex).__name__}: {ex}")
+            self.db.event("download.quantize.failed", {"repo": repo, "revision": revision, "error": str(ex)})
+
     async def _run(self, repo: str, revision: str, e: dict) -> None:
         try:
             if self.s.fake:
                 await self._fake(repo, revision, e)
             else:
                 await self._real(repo, revision, e)
+            if e.get("quantize"):
+                await self._quantize(repo, revision, e)
+                self.db.event("download.quantized", {"repo": repo, "revision": revision})
             self._set(repo, revision, "downloaded", 1.0)
             self.db.event("download.done", {"repo": repo, "revision": revision})
         except asyncio.CancelledError:
@@ -144,6 +253,65 @@ class Downloads:
             log.exception("download %s failed", repo)
             self._set(repo, revision, "failed", 0.0, f"{type(ex).__name__}: {ex}")
             self.db.event("download.failed", {"repo": repo, "revision": revision, "error": str(ex)})
+
+    async def _quantize(self, repo: str, revision: str, e: dict) -> None:
+        q = e.get("quantize") or {}
+        pid = e.get("quantize_plugin") or (e.get("plugins") or [None])[0]
+        pl = self.reg.get(pid) if pid else None
+        if not pl:
+            raise RuntimeError(f"quantize plugin '{pid}' not found")
+        subdir = q.get("cache_subdir") or (e.get("local_name") or repo.split("/")[-1])
+        out_dir = self.s.cache_dir / pl.id / subdir
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self._set(repo, revision, "quantizing", 0.0)
+        if self.s.fake:
+            steps = 10
+            for i in range(1, steps + 1):
+                await asyncio.sleep(0.08 * self.s.fake_speed)
+                self._set(repo, revision, "quantizing", i / steps)
+            (out_dir / "QUANTIZED.txt").write_text(
+                f"fake local quantize ({q.get('format', 'bf4')}) for {repo}@{revision}\n", encoding="utf-8")
+            return
+        entry = list(q.get("entry") or [])
+        if not entry:
+            raise RuntimeError(f"quantize entry missing for {repo}")
+        if entry[0] in ("python", "python3"):
+            entry[0] = sys.executable
+        env = dict(os.environ)
+        env.update({
+            "MOATGATE_RAW_WEIGHTS_DIR": str(self.path(repo, revision)),
+            "MOATGATE_QUANT_OUT_DIR": str(out_dir),
+            "MOATGATE_CACHE_DIR": str(self.s.cache_dir / pl.id),
+            "MOATGATE_PLUGIN_DIR": str(pl.path),
+            "MOATGATE_MODEL_REPO": repo,
+            "MOATGATE_MODEL_REVISION": revision,
+            "MOATGATE_QUANT_FORMAT": str(q.get("format", "bf4")),
+            "PYTHONUNBUFFERED": "1",
+        })
+        prog_re = re.compile(r"MOATGATE_QUANT_PROGRESS\s+([0-9]*\.?[0-9]+)")
+
+        def _exec() -> tuple[int, list[str]]:
+            tail: list[str] = []
+            proc = subprocess.Popen(entry, cwd=str(pl.path), env=env, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, bufsize=1)
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                s = line.rstrip()
+                tail.append(s)
+                if len(tail) > 40:
+                    tail.pop(0)
+                m = prog_re.search(s)
+                if m:
+                    try:
+                        val = max(0.0, min(0.99, float(m.group(1))))
+                        self._set(repo, revision, "quantizing", val)
+                    except ValueError:
+                        pass
+            return proc.wait(), tail
+
+        rc, tail = await asyncio.to_thread(_exec)
+        if rc != 0:
+            raise RuntimeError(f"local quantize exited {rc}: {' | '.join(tail[-5:])}")
 
     async def _fake(self, repo: str, revision: str, e: dict) -> None:
         steps = 20
@@ -157,16 +325,21 @@ class Downloads:
         self._archive_licences(repo, revision, p)
 
     def _archive_licences(self, repo: str, revision: str, target: Path) -> None:
-        """Archive LICENCE/LICENSE/NOTICE/COPYING files into licences_dir after download."""
+        """Archive top-level LICENCE/LICENSE/NOTICE/COPYING files into licences_dir after download/reconcile."""
         dest = self.s.licences_dir / f"{repo.replace('/', '__')}@{revision}"
-        dest.mkdir(parents=True, exist_ok=True)
-        for p in target.rglob("*"):
-            if not p.is_file() or ".cache" in p.parts:
+        try:
+            with os.scandir(target) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=True):
                 continue
-            low = p.name.lower()
+            low = entry.name.lower()
             if low.startswith(("licence", "license", "notice", "copying")):
                 try:
-                    shutil.copy2(p, dest / p.name)
+                    dest.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(entry.path, dest / entry.name)
                 except OSError:
                     pass
 

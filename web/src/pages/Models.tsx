@@ -16,6 +16,7 @@ interface Weight {
   progress: number;
   error: string | null;
   licence_accepted: { by: string; ts: number; licence: string } | null;
+  quantize?: { entry: string[]; label: string; format: string; cache_subdir?: string | null; keep_raw?: boolean; notes?: string | null } | null;
 }
 interface NameRow {
   name: string;
@@ -137,7 +138,7 @@ export default function Models({ state }: { state: StateInfo }) {
                 <span className="badge">{x.licence}</span>
                 <StateBadge w={x} />
               </div>
-              {x.state === "downloading" && <div className="progress"><div style={{ width: `${x.progress * 100}%` }} /></div>}
+              {(x.state === "downloading" || x.state === "quantizing") && <div className="progress"><div style={{ width: `${x.progress * 100}%` }} /></div>}
             </button>
           ))}
           {list.length === 0 && <p className="muted">No weights match. Weights appear here when an installed plugin declares them.</p>}
@@ -165,14 +166,16 @@ export default function Models({ state }: { state: StateInfo }) {
             <p className="muted small">Select a model to see its licence and download it.</p>
           ) : (
             <>
-              <span className="label amber">{w.state === "downloaded" ? "Downloaded" : "Before you download"}</span>
+              <span className="label amber">
+                {w.state === "downloaded" ? (w.licence_accepted ? "Downloaded" : "On disk · accept licence") : "Before you download"}
+              </span>
               <h2>{w.repo}</h2>
               <dl className="kv">
                 <dt>Source</dt><dd><a href={`https://huggingface.co/${w.repo}`} target="_blank" rel="noreferrer">huggingface.co/{w.repo}</a></dd>
                 <dt>Revision</dt><dd>{w.revision}</dd>
                 <dt>Size</dt><dd>{typeof w.size_gb === "number" ? `${w.size_gb} GB` : w.size_gb}</dd>
                 <dt>Cards</dt><dd>{pluginsFor(w).flatMap((p) => p.topologies.map((t) => (t.cards ? `${t.cards}` : "CPU"))).filter((v, i, a) => a.indexOf(v) === i).join(" or ") || "?"}</dd>
-                <dt>First load</dt><dd>builds a local weight cache once</dd>
+                <dt>First load</dt><dd>{w.quantize ? `${w.quantize.label} (runs locally after HF download — weights are never redistributed)` : "builds a local weight cache once"}</dd>
               </dl>
               <div className="note info">
                 <div className="col" style={{ gap: 6 }}>
@@ -189,32 +192,54 @@ export default function Models({ state }: { state: StateInfo }) {
               {w.licence_accepted && (
                 <span className="tiny muted">Accepted by {w.licence_accepted.by} on {new Date(w.licence_accepted.ts * 1000).toLocaleString()}</span>
               )}
-              {w.state !== "downloaded" && w.state !== "downloading" && (
+              {((w.state !== "downloaded" && w.state !== "downloading" && w.state !== "verifying" && w.state !== "quantizing") || (w.state === "downloaded" && !w.licence_accepted)) && (
                 <>
                   <label className="check">
                     <input type="checkbox" checked={accept} onChange={(e) => setAccept(e.target.checked)} />
-                    <span>I have read the licence and accept it for this machine.</span>
+                    <span>
+                      {w.quantize
+                        ? "I have read the upstream licence, confirm I am authorized to download and use this model from Hugging Face in my jurisdiction, and accept it for this machine."
+                        : "I have read the licence and accept it for this machine."}
+                    </span>
                   </label>
-                  {w.gated && (
+                  {w.gated && w.state !== "downloaded" && (
                     <label className="field">
                       Hugging Face token (gated model{data?.hf_token_set ? "; one is stored" : ""})
                       <input type="password" placeholder="stored on the box, never shown again" value={token} onChange={(e) => setToken(e.target.value)} autoComplete="off" />
                     </label>
                   )}
-                  <button className="btn btn-primary" disabled={!accept} onClick={download}>Accept and download</button>
+                  <button className="btn btn-primary" disabled={!accept} onClick={download}>
+                    {w.state === "downloaded"
+                      ? "Accept licence to enable"
+                      : w.quantize
+                        ? "Accept, download & quantize"
+                        : "Accept and download"}
+                  </button>
                 </>
               )}
-              {w.state === "downloading" && (
-                <button className="btn" onClick={() => api("/api/downloads/cancel", { body: { repo: w.repo, revision: w.revision } }).then(reload)}>Cancel download</button>
+              {(w.state === "downloading" || w.state === "quantizing") && (
+                <button className="btn" onClick={() => api("/api/downloads/cancel", { body: { repo: w.repo, revision: w.revision } }).then(reload)}>
+                  {w.state === "quantizing" ? "Cancel quantization" : "Cancel download"}
+                </button>
               )}
               {w.state === "downloaded" && (
-                <button
-                  className="btn btn-danger"
-                  onClick={() => window.confirm(`Delete ${w.repo} from the models volume?`) &&
-                    api("/api/downloads/delete", { body: { repo: w.repo, revision: w.revision } }).then(reload).catch((e) => setMsg(e.message))}
-                >
-                  Delete weights
-                </button>
+                <div className="row" style={{ gap: 8 }}>
+                  {w.quantize && (
+                    <button
+                      className="btn"
+                      onClick={() => api("/api/downloads/quantize", { body: { repo: w.repo, revision: w.revision } }).then(reload).catch((e) => setMsg(e.message))}
+                    >
+                      Re-quantize locally
+                    </button>
+                  )}
+                  <button
+                    className="btn btn-danger"
+                    onClick={() => window.confirm(`Delete ${w.repo} from the models volume?`) &&
+                      api("/api/downloads/delete", { body: { repo: w.repo, revision: w.revision } }).then(reload).catch((e) => setMsg(e.message))}
+                  >
+                    Delete weights
+                  </button>
+                </div>
               )}
               {w.error && <div className="note error">{w.error}</div>}
             </>
@@ -271,9 +296,13 @@ export default function Models({ state }: { state: StateInfo }) {
 }
 
 function StateBadge({ w }: { w: Weight }) {
-  if (w.state === "downloaded") return <span className="badge teal">✓ downloaded</span>;
+  if (w.state === "downloaded") {
+    if (!w.licence_accepted) return <span className="badge amber">on disk · accept licence</span>;
+    return <span className="badge teal">{w.quantize ? "✓ downloaded & quantized" : "✓ downloaded"}</span>;
+  }
   if (w.state === "downloading") return <span className="badge amber">downloading {Math.round(w.progress * 100)} %</span>;
   if (w.state === "verifying") return <span className="badge amber">checking sha256</span>;
+  if (w.state === "quantizing") return <span className="badge amber">quantizing {Math.round(w.progress * 100)} %</span>;
   if (w.state === "failed") return <span className="badge red">failed</span>;
   return <span className="badge amber">licence to accept</span>;
 }

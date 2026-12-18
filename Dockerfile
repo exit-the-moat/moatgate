@@ -9,6 +9,7 @@
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm
 ARG NODE_IMAGE=node:22-bookworm-slim
+ARG TT_BASE_IMAGE=ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64:0.20.0-de59f8a-03fa3af
 
 # ---------------------------------------------------------------- 1. web UI (static files)
 FROM ${NODE_IMAGE} AS ui
@@ -54,7 +55,6 @@ ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/moatgate-entrypoint"]
 CMD ["python", "-m", "moatgate"]
 
 # ---------------------------------------------------------------- 4. card image (Tenstorrent Blackhole tt-metal base)
-ARG TT_BASE_IMAGE=ghcr.io/tenstorrent/tt-inference-server/vllm-tt-metal-src-release-ubuntu-22.04-amd64:0.20.0-de59f8a-03fa3af
 FROM ${TT_BASE_IMAGE} AS tt
 USER root
 RUN apt-get update \
@@ -63,8 +63,16 @@ RUN apt-get update \
  && (getent group moatgate >/dev/null || groupadd --system moatgate) \
  && (id -u moatgate >/dev/null 2>&1 || useradd --system --gid moatgate --home /data --shell /usr/sbin/nologin moatgate) \
  && (id -u runner >/dev/null 2>&1 || useradd --system --gid moatgate --home /nonexistent --shell /usr/sbin/nologin runner) \
- && (id -u builder >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin builder)
-COPY --from=runtime-base /opt/moatgate/venv /opt/moatgate/venv
+ && (id -u builder >/dev/null 2>&1 || useradd --system --home /nonexistent --shell /usr/sbin/nologin builder) \
+ && mkdir -p /home/container_app_user/tt-metal/build/profiler/build_wasm/traces /home/container_app_user/tt-metal/generated \
+ && chmod -R a+rwX /home/container_app_user/tt-metal/build/profiler /home/container_app_user/tt-metal/generated 2>/dev/null || true
+COPY --from=wheel /wheels /wheels
+# Build /opt/moatgate/venv natively with the TT base image's Python (Ubuntu 22.04 /opt/venv/bin/python3)
+# so no broken cross-distro Python 3.12 symlinks exist, and include tt-smi + faster-whisper + Pillow.
+RUN PY="$(command -v /opt/venv/bin/python3 || command -v python3)" \
+ && "$PY" -m venv /opt/moatgate/venv \
+ && /opt/moatgate/venv/bin/pip install --no-cache-dir /wheels/*.whl "tt-smi" "av<16" "faster-whisper" "Pillow" \
+ && rm -rf /wheels
 COPY deploy/entrypoint.sh /usr/local/bin/moatgate-entrypoint
 COPY LICENSE /licenses/moatgate/LICENSE
 ENV PATH=/opt/moatgate/venv/bin:$PATH \
@@ -86,6 +94,6 @@ CMD ["python", "-m", "moatgate"]
 FROM runtime-base AS fake
 LABEL org.opencontainers.image.title="moatgate" \
       org.opencontainers.image.description="Moatgate in fake mode: control plane, gateway and web UI without cards" \
-      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.licenses="LicenseRef-Moatgate-Personal-Use-Only" \
       org.opencontainers.image.source="https://github.com/exit-the-moat/moatgate"
 ENV MOATGATE_FAKE=1

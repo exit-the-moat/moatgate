@@ -37,6 +37,11 @@ def host_health(core: Core) -> dict:
     """Collect real host CPU, RAM, disk, kernel, and Tenstorrent /dev/tenstorrent + hugepage stats."""
     s = core.settings
     du = shutil.disk_usage(s.data_dir)
+    models_target = s.models_dir
+    while not models_target.exists() and models_target.parent != models_target:
+        models_target = models_target.parent
+    models_resolved = models_target.resolve()
+    du_models = shutil.disk_usage(models_resolved)
     ram_total_gb = 0.0
     ram_avail_gb = 0.0
     swap_total_gb = 0.0
@@ -131,6 +136,13 @@ def host_health(core: Core) -> dict:
             "used_gb": round(du.used / 1024 ** 3, 2),
             "free_gb": round(du.free / 1024 ** 3, 2),
             "pct_used": round(du.used / du.total * 100.0, 1) if du.total else 0.0,
+        },
+        "models_disk": {
+            "path": str(models_resolved),
+            "total_gb": round(du_models.total / 1024 ** 3, 2),
+            "used_gb": round(du_models.used / 1024 ** 3, 2),
+            "free_gb": round(du_models.free / 1024 ** 3, 2),
+            "pct_used": round(du_models.used / du_models.total * 100.0, 1) if du_models.total else 0.0,
         },
         "tenstorrent": {
             "dev_present": dev_dir.is_dir(),
