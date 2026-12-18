@@ -164,8 +164,9 @@ def test_video_music_jobs_image_edits_and_metrics(tmp_path):
         wav = c.get(murl, headers=admin)
         assert wav.status_code == 200 and wav.content[:4] == b"RIFF"
 
-        # Prometheus /metrics
-        pm = c.get("/metrics")
+        # Prometheus /metrics (requires auth by default; opt-in MOATGATE_METRICS_PUBLIC=1 for unauthenticated)
+        assert c.get("/metrics").status_code == 401
+        pm = c.get("/metrics", headers=admin)
         assert pm.status_code == 200
         assert "moatgate_cards_total 4" in pm.text
         assert "moatgate_instances_total 3" in pm.text

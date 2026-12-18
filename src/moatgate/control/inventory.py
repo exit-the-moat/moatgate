@@ -159,6 +159,18 @@ def _read_hwmon_sensors() -> list[dict]:
     hwmon_root = Path("/sys/class/hwmon")
     if not hwmon_root.is_dir():
         return []
+    # Map PCI device sysfs path -> tenstorrent card index (if /sys/class/tenstorrent exists)
+    pci_to_card: dict[str, int] = {}
+    tt_class = Path("/sys/class/tenstorrent")
+    if tt_class.is_dir():
+        for td in sorted(tt_class.iterdir()):
+            tail = td.name.split("!")[-1]
+            if not tail.isdigit():
+                continue
+            try:
+                pci_to_card[str((td / "device").resolve())] = int(tail)
+            except OSError:
+                continue
     out = []
     for d in sorted(hwmon_root.iterdir()):
         try:
@@ -168,6 +180,12 @@ def _read_hwmon_sensors() -> list[dict]:
         if "tenstorrent" not in name and "blackhole" not in name and "wormhole" not in name:
             continue
         entry: dict = {"hwmon": d.name, "name": name}
+        try:
+            dev_real = str((d / "device").resolve())
+            if dev_real in pci_to_card:
+                entry["card_index"] = pci_to_card[dev_real]
+        except OSError:
+            pass
         for f, key, scale in (("temp1_input", "temp_c", 1000.0), ("power1_input", "power_w", 1_000_000.0),
                               ("power1_average", "power_w", 1_000_000.0)):
             if key in entry:
@@ -186,6 +204,23 @@ def _read_hwmon_sensors() -> list[dict]:
                 pass
         out.append(entry)
     return out
+
+
+def match_hwmon_to_cards(card_indices: list[int], hwmon: list[dict]) -> dict[int, dict]:
+    """Match hwmon entries to card indices by explicit PCI/sysfs card_index first, then positional fallback."""
+    mapped: dict[int, dict] = {}
+    unmatched_hwmon: list[dict] = []
+    idx_set = set(card_indices)
+    for hm in hwmon:
+        ci = hm.get("card_index")
+        if isinstance(ci, int) and ci in idx_set and ci not in mapped:
+            mapped[ci] = hm
+        else:
+            unmatched_hwmon.append(hm)
+    remaining_cards = [ci for ci in card_indices if ci not in mapped]
+    for ci, hm in zip(remaining_cards, unmatched_hwmon):
+        mapped[ci] = hm
+    return mapped
 
 
 def _parse_ttsmi_snapshot(raw: str) -> tuple[list[Card], list[Link], str | None]:
@@ -216,8 +251,7 @@ def _parse_ttsmi_snapshot(raw: str) -> tuple[list[Card], list[Link], str | None]
                           dram_usable_gb=dram, firmware=str(fw) if fw else None, temp_c=temp_f))
     links: list[Link] = []
     seen_pairs: set[tuple[int, int]] = set()
-    for c in cards:
-        d = devs[c.index] if c.index < len(devs) else {}
+    for c, d in zip(cards, devs):
         for conn in d.get("connected_devices") or d.get("ethernet_links") or []:
             peer = conn.get("remote_device_id") if isinstance(conn, dict) else None
             if isinstance(peer, int) and peer != c.index:
@@ -265,9 +299,10 @@ def detect_inventory(card_links: str | None = None) -> Inventory:
             c.device_node = f"/dev/tenstorrent/{dev_id}"
     elif not cards and not ttsmi:
         warnings.append("no /dev/tenstorrent and no tt-smi: no cards detected")
-    hwmon = _read_hwmon_sensors()
-    for c, hm in zip(cards, hwmon):
-        if c.temp_c is None and "temp_c" in hm:
+    hwmon_map = match_hwmon_to_cards([c.index for c in cards], _read_hwmon_sensors())
+    for c in cards:
+        hm = hwmon_map.get(c.index)
+        if hm and c.temp_c is None and "temp_c" in hm:
             c.temp_c = hm["temp_c"]
     link_spec = (card_links if card_links is not None else os.environ.get("MOATGATE_CARD_LINKS", "")).strip()
     if link_spec and len(cards) >= 2:

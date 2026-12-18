@@ -131,7 +131,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
       for (const t of [...p.topologies].filter((x) => x.cards > 0).sort((x, y) => x.cards - y.cards)) {
         const sets = candidateSets(inv, t.cards, card, t.links === "required");
         if (sets.length) {
-          a = { plugin: pid, topology: t.name, cards: sets[sets.length - 1] };
+          a = { plugin: pid, topology: t.name, cards: sets[0] };
           break;
         }
       }
@@ -207,7 +207,13 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     if (curDisabled.has(cardIdx)) curDisabled.delete(cardIdx);
     else curDisabled.add(cardIdx);
     try {
-      await api("/api/inventory/override", { method: "PUT", body: { disabled: [...curDisabled].sort((a, b) => a - b) } });
+      await api("/api/inventory/override", {
+        method: "PUT",
+        body: {
+          links: inv.links.map((l) => [l.a, l.b]),
+          disabled: [...curDisabled].sort((a, b) => a - b),
+        },
+      });
       reload();
       suggested.reload();
     } catch (e) {

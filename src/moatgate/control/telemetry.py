@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from .inventory import _parse_ttsmi_snapshot, _read_hwmon_sensors
+from .inventory import _parse_ttsmi_snapshot, _read_hwmon_sensors, match_hwmon_to_cards
 
 if TYPE_CHECKING:
     from ..core import Core
@@ -161,16 +161,17 @@ def host_health(core: Core) -> dict:
     }
 
 
-def _read_live_card_metrics(n_cards: int, fake: bool) -> dict[int, dict]:
+def _read_live_card_metrics(card_indices: list[int] | int, fake: bool) -> dict[int, dict]:
     """Read live per-card telemetry from hwmon + tt-smi -s on real hosts. Fake mode keeps None."""
+    indices = list(range(card_indices)) if isinstance(card_indices, int) else list(card_indices)
     out: dict[int, dict] = {
         i: {"temp_c": None, "power_w": None, "ddr_used_gb": None, "ddr_total_gb": None, "aiclk_mhz": None}
-        for i in range(n_cards)
+        for i in indices
     }
     if fake:
         return out
-    hwmon = _read_hwmon_sensors()
-    for idx, hm in enumerate(hwmon):
+    hwmon_map = match_hwmon_to_cards(indices, _read_hwmon_sensors())
+    for idx, hm in hwmon_map.items():
         if idx in out:
             out[idx]["temp_c"] = hm.get("temp_c")
             out[idx]["power_w"] = hm.get("power_w")
@@ -184,12 +185,11 @@ def _read_live_card_metrics(n_cards: int, fake: bool) -> dict[int, dict]:
                 data = json.loads(p.stdout)
                 devs = data.get("device_info") or data.get("devices") or []
                 cards, _, _ = _parse_ttsmi_snapshot(p.stdout)
-                for c in cards:
+                for c, d in zip(cards, devs):
                     slot = out.setdefault(c.index, {})
                     if c.temp_c is not None:
                         slot["temp_c"] = c.temp_c
                     slot.setdefault("ddr_total_gb", c.dram_usable_gb)
-                    d = devs[c.index] if c.index < len(devs) else {}
                     tel = d.get("telemetry") or {}
                     for src_k, dst_k in (("power", "power_w"), ("board_power", "power_w"), ("tdp", "power_w"),
                                          ("aiclk", "aiclk_mhz"), ("ddr_used_gb", "ddr_used_gb")):
@@ -257,7 +257,7 @@ class TelemetrySampler:
         """Take one telemetry sample across all known cards and store it in SQLite."""
         now = time.time()
         inv = self.core.inventory()
-        metrics = _read_live_card_metrics(len(inv.cards), self.core.settings.fake)
+        metrics = _read_live_card_metrics([c.index for c in inv.cards], self.core.settings.fake)
         actual = self.core.controller.actual
         card_to_inst: dict[int, tuple[str, str]] = {}
         for iid, inst in actual.items():
@@ -272,8 +272,8 @@ class TelemetrySampler:
             if ddr_used is None and iid and iid in actual:
                 # Report the declared topology footprint when live DDR counters aren't available.
                 inst = actual[iid]
-                if inst.topology.cards:
-                    ddr_used = round(inst.topology.dram_gb_per_card, 2)
+                if inst.topology.cards and isinstance(inst.topology.card_dram_gb, (int, float)):
+                    ddr_used = round(float(inst.topology.card_dram_gb), 2)
             row = {
                 "ts": now,
                 "card": c.index,

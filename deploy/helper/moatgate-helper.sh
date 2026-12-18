@@ -116,7 +116,7 @@ pull() {
 restart() {
   case "$ENGINE" in
     docker) (cd "$COMPOSE_DIR" && docker compose up -d --wait --wait-timeout 300);;
-    podman) systemctl daemon-reload && systemctl restart "$UNIT" && podman healthcheck run systemd-"$UNIT" >/dev/null 2>&1 || true;;
+    podman) systemctl daemon-reload && systemctl restart "$UNIT" && { podman healthcheck run systemd-"$UNIT" >/dev/null 2>&1 || true; };;
     fake) true;;
   esac
 }
@@ -136,14 +136,27 @@ logs_tail() {
 }
 
 handle() {
-  local id action version digest backup prev img
+  local id action version digest backup prev img backups_root backup_real db_backup_real
   id="$(json_get "$REQ" id)"; action="$(json_get "$REQ" action)"; version="$(json_get "$REQ" version)"
   digest="$(json_get "$REQ" digest)"; backup="$(json_get "$REQ" backup)"
   mv "$REQ" "$REQ.processing"
   if ! msg="$(verify_digest "$version" "$digest" 2>&1)"; then
     write_json "$RES" id="$id" status=refused version="$version" detail="$msg"; return; fi
-  if [ -z "$backup" ] || [ ! -f "$backup/moatgate.sqlite" ]; then
+  if [ -z "$backup" ] || [ -L "$backup" ] || [ -L "$backup/moatgate.sqlite" ]; then
+    write_json "$RES" id="$id" status=refused version="$version" detail="backup invalid or symlink: $backup"; return; fi
+  backups_root="$(realpath -m "$DATA/backups")"
+  if ! backup_real="$(realpath -e "$backup" 2>/dev/null)"; then
     write_json "$RES" id="$id" status=refused version="$version" detail="backup missing: $backup"; return; fi
+  case "$backup_real" in
+    "$backups_root"/*) ;;
+    *) write_json "$RES" id="$id" status=refused version="$version" detail="backup path outside $backups_root: $backup"; return;;
+  esac
+  if ! db_backup_real="$(realpath -e "$backup_real/moatgate.sqlite" 2>/dev/null)" || [ ! -f "$db_backup_real" ] || [ -L "$backup_real/moatgate.sqlite" ]; then
+    write_json "$RES" id="$id" status=refused version="$version" detail="backup db missing or invalid: $backup"; return; fi
+  case "$db_backup_real" in
+    "$backups_root"/*) ;;
+    *) write_json "$RES" id="$id" status=refused version="$version" detail="backup db path outside $backups_root"; return;;
+  esac
   prev="$(current_image)"; echo "$prev" > "$CTL/previous-image"
   img="ghcr.io/exit-the-moat/moatgate@$digest"
   [ "$ENGINE" = fake ] && img="fake/moatgate@$digest"
@@ -158,7 +171,14 @@ handle() {
     LOG_TAIL_FILE="$(mktemp)"; export LOG_TAIL_FILE; logs_tail "$LOG_TAIL_FILE"
     stop_container || true
     set_image "$prev"
-    cp "$backup/moatgate.sqlite" "$DATA/db/moatgate.sqlite"
+    if [ ! -L "$DATA/db" ] && [ ! -L "$DATA/db/moatgate.sqlite" ]; then
+      cp --no-dereference "$db_backup_real" "$DATA/db/moatgate.sqlite"
+      if id -u moatgate >/dev/null 2>&1; then
+        chown moatgate:moatgate "$DATA/db/moatgate.sqlite" 2>/dev/null || true
+      else
+        chown --reference="$DATA/db" "$DATA/db/moatgate.sqlite" 2>/dev/null || true
+      fi
+    fi
     rm -f "$DATA/db/moatgate.sqlite-wal" "$DATA/db/moatgate.sqlite-shm"
     restart || true
     write_json "$RES" id="$id" status=rolled_back version="$version" detail="$version did not become healthy; restored $prev and the DB backup"

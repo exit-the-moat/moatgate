@@ -12,6 +12,7 @@ import fnmatch
 import hashlib
 import hmac
 import json
+import os
 import secrets
 import time
 import uuid
@@ -48,6 +49,14 @@ class Principal:
     @property
     def can_operate(self) -> bool:
         return self.is_admin or self.role in ("admin", "operator")
+
+    @property
+    def can_write(self) -> bool:
+        return self.is_admin or self.role != "viewer"
+
+    @property
+    def owner_id(self) -> str:
+        return f"key:{self.key_id}" if self.key_id else self.name
 
     def allows_model(self, name: str, modality: str | None = None) -> bool:
         if self.is_admin:
@@ -93,6 +102,49 @@ class AuthStore:
     def __init__(self, db: DB):
         self.db = db
         self._hits: dict[str, deque] = {}
+        self._auth_fails: dict[str, deque] = {}
+
+    def _auth_limit(self) -> tuple[int, float]:
+        try:
+            max_attempts = max(3, int(os.environ.get("MOATGATE_LOGIN_MAX_ATTEMPTS", "10")))
+        except ValueError:
+            max_attempts = 10
+        try:
+            window_s = max(10.0, float(os.environ.get("MOATGATE_LOGIN_WINDOW_S", "300")))
+        except ValueError:
+            window_s = 300.0
+        return max_attempts, window_s
+
+    def check_auth_throttle(self, *buckets: str) -> None:
+        max_attempts, window_s = self._auth_limit()
+        now = time.monotonic()
+        for b in buckets:
+            q = self._auth_fails.get(b)
+            if not q:
+                continue
+            while q and now - q[0] > window_s:
+                q.popleft()
+            if len(q) >= max_attempts:
+                retry = max(1, int(window_s - (now - q[0])) + 1)
+                raise APIError(
+                    429,
+                    "rate_limit_error",
+                    "too many failed authentication attempts; try again later",
+                    retry_after=retry,
+                )
+
+    def record_auth_failure(self, *buckets: str) -> None:
+        _, window_s = self._auth_limit()
+        now = time.monotonic()
+        for b in buckets:
+            q = self._auth_fails.setdefault(b, deque())
+            while q and now - q[0] > window_s:
+                q.popleft()
+            q.append(now)
+
+    def clear_auth_failures(self, *buckets: str) -> None:
+        for b in buckets:
+            self._auth_fails.pop(b, None)
 
     # ---- first start ----
     def bootstrap(self, admin_password: str | None, log) -> None:
@@ -121,6 +173,7 @@ class AuthStore:
         if username == "admin":
             self.db.execute("UPDATE admin SET password_hash=? WHERE id=1", (pw_h,))
         self.db.execute("UPDATE users SET pw_hash=? WHERE username=?", (pw_h, username))
+        self.db.execute("DELETE FROM sessions WHERE principal=?", (username,))
 
     def check_password(self, pw: str, username: str = "admin") -> str | None:
         """Verify username/password and return the verified role name, or None on failure."""
@@ -181,8 +234,10 @@ class AuthStore:
     def delete_user(self, username: str) -> None:
         if username == "admin":
             raise APIError(400, "invalid_request_error", "cannot delete built-in admin account")
+        now = time.time()
         self.db.execute("DELETE FROM users WHERE username=?", (username,))
         self.db.execute("DELETE FROM sessions WHERE principal=?", (username,))
+        self.db.execute("UPDATE api_keys SET revoked=? WHERE owner=? AND revoked IS NULL", (now, username))
         self.db.event("user.delete", {"username": username})
 
     def get_oidc_config(self) -> dict:
@@ -199,6 +254,8 @@ class AuthStore:
         return {**cfg, "client_secret_set": has_secret}
 
     def set_oidc_config(self, body: dict) -> dict:
+        if body.get("default_role") is not None and body["default_role"] not in ROLES:
+            raise APIError(400, "invalid_request_error", f"default_role must be one of {ROLES}")
         cur = json.loads(self.db.get_meta("oidc_config") or "{}")
         for k in ("enabled", "issuer_url", "client_id", "redirect_uri", "default_role", "scopes"):
             if k in body and body[k] is not None:
@@ -371,14 +428,22 @@ class AuthStore:
         return [self.key_info(r["id"]) for r in self.db.all("SELECT id FROM api_keys ORDER BY created")]
 
     def update_key(self, kid: str, **fields) -> dict:
+        self.key_info(kid)  # raises KeyError if not found
         allowed = {"name", "scopes", "claude_aliases", "rate_limit_rpm", "expires"}
+        nullable = {"rate_limit_rpm", "expires"}
+        updated_fields: list[str] = []
         for k, v in fields.items():
-            if k not in allowed or v is None:
+            if k not in allowed:
                 continue
+            if v is None and k not in nullable:
+                continue
+            if k == "rate_limit_rpm" and v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 1):
+                raise APIError(400, "invalid_request_error", "rate_limit_rpm must be >= 1", param="rate_limit_rpm")
             if k in ("scopes", "claude_aliases"):
                 v = json.dumps(v)
             self.db.execute(f"UPDATE api_keys SET {k}=? WHERE id=?", (v, kid))
-        self.db.event("key.update", {"id": kid, "fields": sorted(k for k, v in fields.items() if v is not None)})
+            updated_fields.append(k)
+        self.db.event("key.update", {"id": kid, "fields": sorted(updated_fields)})
         return self.key_info(kid)
 
     def revoke_key(self, kid: str) -> None:

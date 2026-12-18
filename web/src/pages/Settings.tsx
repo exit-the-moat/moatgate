@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { api, StateInfo } from "../api";
+import { api, Inventory, StateInfo } from "../api";
 import { usePoll } from "../App";
 
 export default function Settings({ state, onLogout }: { state: StateInfo; onLogout: () => void }) {
@@ -114,7 +114,22 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
               </div>
               <div className="row">
                 <button className="btn btn-small" onClick={saveOverride}>Apply override</button>
-                <button className="btn btn-small" onClick={() => api("/api/inventory/override", { method: "DELETE" }).then(() => setMsg("Override cleared.")).catch((e) => setErr(e.message))}>Clear override</button>
+                <button
+                  className="btn btn-small"
+                  onClick={() => {
+                    setErr(null);
+                    setMsg(null);
+                    api<Inventory>("/api/inventory/override", { method: "DELETE" })
+                      .then((fresh) => {
+                        setLinksEdit(fresh.links.map((l) => `${l.a}-${l.b}`).join(", "));
+                        setDisabledEdit(fresh.cards.filter((c) => !c.enabled).map((c) => c.index));
+                        setMsg("Override cleared.");
+                      })
+                      .catch((e) => setErr(e.message));
+                  }}
+                >
+                  Clear override
+                </button>
               </div>
             </div>
           </details>
@@ -250,7 +265,9 @@ export default function Settings({ state, onLogout }: { state: StateInfo; onLogo
           fd.append("name", vName);
           fd.append("transcript", vText);
           fd.append("consent", "true");
-          api("/api/voices", { form: fd }).then(() => { voices.reload(); setVName(""); setVText(""); setConsent(false); }).catch((e) => setMsg(e.message));
+          api("/api/voices", { form: fd })
+            .then(() => { voices.reload(); setVName(""); setVText(""); setConsent(false); setErr(null); setMsg("Voice uploaded."); })
+            .catch((e) => { setMsg(null); setErr(e.message); });
         }}>Upload voice</button>
       </section>
     </>

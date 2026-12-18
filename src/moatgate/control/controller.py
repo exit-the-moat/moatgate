@@ -121,6 +121,9 @@ class Controller:
         self.inventory_fn = inventory_fn
         self.weights_ready = weights_ready
         self.actual: dict[str, Instance] = {}
+        self._starting: dict[str, Instance] = {}
+        self._shutting_down: bool = False
+        self.on_instance_stopped = None
         self.current_plan: Plan | None = None
         self.switches: dict[str, Switch] = {}
         self.current_switch: Switch | None = None
@@ -162,6 +165,8 @@ class Controller:
     # ------------------------------------------------------------------ apply
     async def apply(self, plan: Plan, principal: str = "admin", extra_env: dict[str, dict[str, str]] | None = None,
                     ) -> Switch:
+        if self._shutting_down:
+            raise RuntimeError("moatgate is shutting down")
         if self.busy:
             raise RuntimeError(f"a switch is already running ({self.current_switch.id})")
         v = self.validate(plan)
@@ -197,6 +202,11 @@ class Controller:
 
     async def _run(self, sw: Switch, extra_env: dict[str, dict[str, str]]) -> None:
         async with self._lock:
+            if self._shutting_down:
+                sw.state, sw.error = "cancelled", "moatgate is shutting down"
+                sw.finished = time.time()
+                sw.publish()
+                return
             try:
                 await self._run_locked(sw, extra_env)
             except Exception as e:  # noqa: BLE001
@@ -321,6 +331,8 @@ class Controller:
         results = await asyncio.gather(*(self.sup.stop(i) for i in insts))
         for i, clean in zip(insts, results):
             self.actual.pop(i.key, None)
+            if self.on_instance_stopped:
+                self.on_instance_stopped(i.key)
             stopped.append((i, clean))
             sw.item(i.key).update(state=i.state, detail="closed cleanly" if clean else "no close marker: unclean")
             sw.say(f"stopped {i.key}: {'clean' if clean else 'UNCLEAN (no close marker)'}")
@@ -329,23 +341,34 @@ class Controller:
         first_build = [i for i in new if not (self.settings.cache_dir / i.plugin.id
                                                / cache_key(i.plugin, i.topology)).exists() and i.cards]
         rest = [i for i in new if i not in first_build]
+        for i in new:
+            self._starting[i.key] = i
         out: list[tuple[Instance, bool]] = []
-        # cache builds one at a time (Ep3 lesson: never build caches twice at once on one disk), the rest in parallel
-        par = asyncio.gather(*(self._bring_up(sw, i, inv) for i in rest))
-        for i in first_build:
-            out.append((i, await self._bring_up(sw, i, inv)))
-        out.extend(zip(rest, await par))
+        try:
+            # cache builds one at a time (Ep3 lesson: never build caches twice at once on one disk), the rest in parallel
+            par = asyncio.gather(*(self._bring_up(sw, i, inv) for i in rest))
+            for i in first_build:
+                out.append((i, await self._bring_up(sw, i, inv)))
+            out.extend(zip(rest, await par))
+        finally:
+            for i in new:
+                self._starting.pop(i.key, None)
         return out
 
-    async def _bring_up(self, sw: Switch, inst: Instance, inv: Inventory) -> bool:
-        it = sw.item(inst.key)
+    async def _bring_up(self, sw: Switch, inst: Instance, inv: Inventory, *, item: dict | None = None) -> bool:
+        it = item if item is not None else sw.item(inst.key)
         inst.reset_retried = False
         inst.fail_reason = ""
         for attempt in (1, 2):
-            if sw.cancel_requested:
+            if sw.cancel_requested or self._shutting_down:
                 inst.fail_reason = "cancelled"
                 return False
-            self.sup.start(inst)
+            try:
+                self.sup.start(inst)
+            except Exception as ex:  # noqa: BLE001
+                inst.fail_reason = f"start failed: {type(ex).__name__}: {ex}"
+                sw.say(f"{inst.key} start failed: {inst.fail_reason}")
+                break
             it.update(state="starting", detail=f"attempt {attempt}")
             sw.say(f"start {inst.key} (attempt {attempt})")
 
@@ -371,7 +394,8 @@ class Controller:
                 await self.sup.stop(inst, timeout_s=10)
             if res == "open_failure" and attempt == 1 and inst.cards:
                 group = sorted({g for c in inst.cards for g in inv.reset_group(c)})
-                others = [k for k, i in self.actual.items() if set(i.cards) & set(group)]
+                live_and_starting = {**self.actual, **self._starting}
+                others = [k for k, i in live_and_starting.items() if k != inst.key and set(i.cards) & set(group)]
                 if others:
                     inst.fail_reason = f"device open failed; reset of {group} skipped because {others} active"
                     sw.say(f"{inst.key}: device open failed, but a reset of {group} would stop {others}; not retried")
@@ -405,6 +429,8 @@ class Controller:
             if i.alive():
                 await self.sup.stop(i)
             self.actual.pop(i.key, None)
+            if self.on_instance_stopped:
+                self.on_instance_stopped(i.key)
         # bring back what was stopped (best effort), with the same reset rules
         inv = self.inventory_fn()
         restored = []
@@ -413,14 +439,15 @@ class Controller:
                 continue
             again = Instance(plugin=old.plugin, topology=old.topology, cards=old.cards, cpus=old.cpus,
                              extra_env={k: v for k, v in old.extra_env.items() if not k.startswith("MOATGATE_FAKE_")})
-            sw.items.append({"key": again.key, "action": "restore", "cards": again.cards,
-                             "label": again.plugin.manifest.display_name, "state": "waiting", "phase": "waiting",
-                             "progress": 0.0, "detail": "restoring the previous plan"})
-            ok = await self._bring_up(sw, again, inv)
+            restore_it = {"key": again.key, "action": "restore", "cards": again.cards,
+                          "label": again.plugin.manifest.display_name, "state": "waiting", "phase": "waiting",
+                          "progress": 0.0, "detail": "restoring the previous plan"}
+            sw.items.append(restore_it)
+            ok = await self._bring_up(sw, again, inv, item=restore_it)
             if ok:
                 again.accepting = True
                 self.actual[again.key] = again
-                sw.item(again.key).update(state="ready", detail="restored")
+                restore_it.update(state="ready", phase="ready", progress=1.0, detail="restored")
                 restored.append(again.key)
         sw.state = "cancelled" if cancelled else ("rolled_back" if restored or not stopped else "failed")
         sw.error = why
@@ -428,6 +455,8 @@ class Controller:
 
     # ------------------------------------------------------------------ stop everything (shutdown / update)
     async def stop_all(self, reason: str = "shutdown") -> list[tuple[str, bool]]:
+        if reason == "shutdown":
+            self._shutting_down = True
         async with self._lock:
             insts = list(self.actual.values())
             for i in insts:
@@ -436,6 +465,9 @@ class Controller:
             while any(i.inflight for i in insts) and time.monotonic() - t0 < self.settings.drain_timeout_s:
                 await asyncio.sleep(0.05)
             res = await asyncio.gather(*(self.sup.stop(i) for i in insts))
+            for i in insts:
+                if self.on_instance_stopped:
+                    self.on_instance_stopped(i.key)
             self.actual.clear()
             self.current_plan = None
             self.db.event("instances.stop_all", {"reason": reason, "clean": dict((i.key, c) for i, c in

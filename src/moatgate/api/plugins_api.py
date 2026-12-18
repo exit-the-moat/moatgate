@@ -135,11 +135,27 @@ async def rollback_update(body: UpdateBody, request: Request, p: Principal = Dep
 
 # ---------------------------------------------------------------- voices (TTS references; private, never shipped)
 VOICE_ID = re.compile(r"^[a-z0-9][a-z0-9-]{0,40}$")
+SAFE_OWNER = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}$")
+MAX_VOICE_BYTES = 20_000_000
+
+
+def _voice_dir(request: Request, p: Principal):
+    base = core(request).settings.voices_dir.resolve()
+    if p.key_id:
+        folder = f"key-{p.key_id}"
+    else:
+        if not SAFE_OWNER.match(p.name):
+            raise APIError(400, "invalid_request_error", "invalid principal name for voices")
+        folder = p.name
+    d = (base / folder).resolve()
+    if d == base or not d.is_relative_to(base):
+        raise APIError(400, "invalid_request_error", "invalid voice directory")
+    return d
 
 
 @router.get("/voices")
 async def voices(request: Request, p: Principal = Depends(require_admin)):
-    d = core(request).settings.voices_dir / p.name
+    d = _voice_dir(request, p)
     out = []
     if d.is_dir():
         for meta in sorted(d.glob("*.json")):
@@ -153,15 +169,30 @@ async def upload_voice(request: Request, file: UploadFile = File(...), transcrip
     """Voice cloning needs the speaker's consent (plan section 6, licence consequences): the checkbox is required."""
     if not consent:
         raise APIError(400, "invalid_request_error", "confirm that you have the speaker's consent to clone this voice")
-    data = await file.read()
-    if data[:4] != b"RIFF" or len(data) > 20_000_000:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > MAX_VOICE_BYTES:
+            raise APIError(400, "invalid_request_error", "upload a WAV file under 20 MB")
+        chunks.append(chunk)
+    data = b"".join(chunks)
+    if data[:4] != b"RIFF":
         raise APIError(400, "invalid_request_error", "upload a WAV file under 20 MB")
-    vid = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:30] + "-" + uuid.uuid4().hex[:6]
-    d = core(request).settings.voices_dir / p.name
+    slug = re.sub(r"[^a-z0-9-]+", "-", name.lower()).strip("-")[:30] or "voice"
+    vid = slug + "-" + uuid.uuid4().hex[:6]
+    d = _voice_dir(request, p)
     d.mkdir(parents=True, exist_ok=True)
+    for ext in ("wav", "txt", "json"):
+        target = (d / f"{vid}.{ext}").resolve()
+        if not target.is_relative_to(d):
+            raise APIError(400, "invalid_request_error", "bad voice id")
     (d / f"{vid}.wav").write_bytes(data)
     (d / f"{vid}.txt").write_text(transcript, encoding="utf-8")
-    meta = {"id": vid, "name": name, "bytes": len(data), "consent_confirmed_at": time.time(), "owner": p.name}
+    meta = {"id": vid, "name": name, "bytes": len(data), "consent_confirmed_at": time.time(), "owner": p.owner_id}
     (d / f"{vid}.json").write_text(json.dumps(meta), encoding="utf-8")
     core(request).db.event("voice.upload", {"id": vid}, p.name)
     return meta
@@ -171,7 +202,9 @@ async def upload_voice(request: Request, file: UploadFile = File(...), transcrip
 async def delete_voice(vid: str, request: Request, p: Principal = Depends(require_admin)):
     if not VOICE_ID.match(vid):
         raise APIError(400, "invalid_request_error", "bad voice id")
-    d = core(request).settings.voices_dir / p.name
+    d = _voice_dir(request, p)
     for ext in ("wav", "txt", "json"):
-        (d / f"{vid}.{ext}").unlink(missing_ok=True)
+        target = (d / f"{vid}.{ext}").resolve()
+        if target.is_relative_to(d):
+            target.unlink(missing_ok=True)
     return {"ok": True}

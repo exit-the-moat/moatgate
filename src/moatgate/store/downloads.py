@@ -25,6 +25,7 @@ from pathlib import Path
 
 from ..config import Settings
 from ..db import DB
+from ..env_util import clean_subprocess_env
 from ..errors import APIError
 from ..plugins.registry import Registry
 
@@ -234,6 +235,8 @@ class Downloads:
             log.exception("quantize %s failed", repo)
             self._set(repo, revision, "failed", 0.0, f"quantize failed: {type(ex).__name__}: {ex}")
             self.db.event("download.quantize.failed", {"repo": repo, "revision": revision, "error": str(ex)})
+        finally:
+            self._tasks.pop(dl_key(repo, revision), None)
 
     async def _run(self, repo: str, revision: str, e: dict) -> None:
         try:
@@ -253,6 +256,8 @@ class Downloads:
             log.exception("download %s failed", repo)
             self._set(repo, revision, "failed", 0.0, f"{type(ex).__name__}: {ex}")
             self.db.event("download.failed", {"repo": repo, "revision": revision, "error": str(ex)})
+        finally:
+            self._tasks.pop(dl_key(repo, revision), None)
 
     async def _quantize(self, repo: str, revision: str, e: dict) -> None:
         q = e.get("quantize") or {}
@@ -277,8 +282,7 @@ class Downloads:
             raise RuntimeError(f"quantize entry missing for {repo}")
         if entry[0] in ("python", "python3"):
             entry[0] = sys.executable
-        env = dict(os.environ)
-        env.update({
+        env = clean_subprocess_env({
             "MOATGATE_RAW_WEIGHTS_DIR": str(self.path(repo, revision)),
             "MOATGATE_QUANT_OUT_DIR": str(out_dir),
             "MOATGATE_CACHE_DIR": str(self.s.cache_dir / pl.id),
@@ -358,12 +362,14 @@ class Downloads:
         self.db.execute("UPDATE downloads SET bytes_total=? WHERE key=?", (total, dl_key(repo, revision)))
         target = self.path(repo, revision)
         target.mkdir(parents=True, exist_ok=True)
+        partial = target / ".partial"
+        partial.write_text("in-progress\n", encoding="utf-8")
         job = asyncio.create_task(asyncio.to_thread(
             snapshot_download, repo_id=repo, revision=info.sha or revision, local_dir=str(target),
             allow_patterns=patterns, token=token))
         while not job.done():
             await asyncio.sleep(1.0)
-            have = sum(f.stat().st_size for f in target.rglob("*") if f.is_file() and ".cache" not in f.parts)
+            have = self._scan_bytes(target)
             self._set(repo, revision, "downloading", min(0.99, have / total))
         await job
         self._archive_licences(repo, revision, target)
@@ -371,6 +377,23 @@ class Downloads:
         bad = await asyncio.to_thread(self._verify, target, files)
         if bad:
             raise RuntimeError(f"sha256 mismatch after download: {', '.join(bad[:5])}")
+        partial.unlink(missing_ok=True)
+
+    @staticmethod
+    def _scan_bytes(target: Path) -> int:
+        total = 0
+        try:
+            for f in target.rglob("*"):
+                if ".cache" in f.parts or f.name == ".partial":
+                    continue
+                try:
+                    if f.is_file():
+                        total += f.stat().st_size
+                except OSError:
+                    continue
+        except OSError:
+            pass
+        return total
 
     @staticmethod
     def _verify(target: Path, files) -> list[str]:
@@ -404,11 +427,14 @@ class Downloads:
     def delete(self, repo: str, revision: str, in_use: bool) -> None:
         if in_use:
             raise APIError(409, "invalid_request_error", f"{repo} is used by a running instance; stop it first")
-        self.cancel(repo, revision)
+        k = dl_key(repo, revision)
+        t = self._tasks.get(k)
+        if t and not t.done():
+            raise APIError(409, "invalid_request_error", f"{repo} is currently downloading or quantizing; cancel it first")
         p = self.path(repo, revision)
         if p.exists():
             shutil.rmtree(p)
-        self.db.execute("DELETE FROM downloads WHERE key=?", (dl_key(repo, revision),))
+        self.db.execute("DELETE FROM downloads WHERE key=?", (k,))
         self.db.event("download.delete", {"repo": repo, "revision": revision})
 
     async def shutdown(self) -> None:

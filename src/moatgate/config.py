@@ -63,6 +63,7 @@ class Settings:
     admin_password: str | None = None  # dev convenience only; otherwise one is generated at first start
     log_level: str = "INFO"
     static_dir: Path | None = None
+    metrics_public: bool = False
 
     # ---- derived paths (plan section 2) ----
     @property
@@ -156,6 +157,7 @@ def load_settings(**overrides) -> Settings:
         admin_password=env.get("MOATGATE_ADMIN_PASSWORD") or None,
         log_level=env.get("MOATGATE_LOG_LEVEL", "INFO"),
         static_dir=Path(env["MOATGATE_STATIC"]) if env.get("MOATGATE_STATIC") else None,
+        metrics_public=_bool("MOATGATE_METRICS_PUBLIC", False),
     )
     for k in DEFAULT_LINKS:  # MOATGATE_LINK_HOME, MOATGATE_LINK_DOCS, ...
         if env.get(f"MOATGATE_LINK_{k.upper()}"):

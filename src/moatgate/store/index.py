@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import time
 from dataclasses import dataclass, field
@@ -20,6 +21,33 @@ import httpx
 from ..minisign import MinisignError, PublicKey, load_public_key, verify
 
 log = logging.getLogger("moatgate.index")
+
+INDEX_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,40}$")
+MAX_INDEX_BYTES = 10 * 1024 * 1024  # 10 MiB cap on index.json / index.json.minisig
+
+
+def validate_index_name(name: str, *, allow_official: bool = False) -> str:
+    if not isinstance(name, str) or not INDEX_NAME_RE.match(name):
+        raise ValueError("index name must match ^[a-z0-9][a-z0-9-]{1,40}$")
+    if not allow_official and name == "official":
+        raise ValueError("index name 'official' is reserved")
+    return name
+
+
+def validate_index_url(url: str, *, allow_insecure: bool = False) -> str:
+    if not isinstance(url, str) or not url.strip():
+        raise ValueError("index url is required")
+    parts = [u.strip() for u in url.split(",") if u.strip()]
+    if not parts:
+        raise ValueError("index url is required")
+    for part in parts:
+        u = urlparse(part)
+        if u.scheme == "https" and u.netloc:
+            continue
+        if allow_insecure and (u.scheme in ("http", "file") or (not u.scheme and Path(part).is_dir())):
+            continue
+        raise ValueError(f"index url '{part}' must use https://")
+    return url
 
 
 @dataclass
@@ -43,15 +71,25 @@ class IndexState:
 def _read(url: str, name: str) -> bytes:
     u = urlparse(url)
     if u.scheme in ("http", "https"):
-        r = httpx.get(url.rstrip("/") + "/" + name, timeout=30, follow_redirects=True)
-        r.raise_for_status()
-        return r.content
+        chunks: list[bytes] = []
+        total = 0
+        with httpx.stream("GET", url.rstrip("/") + "/" + name, timeout=30, follow_redirects=True) as r:
+            r.raise_for_status()
+            for chunk in r.iter_bytes():
+                total += len(chunk)
+                if total > MAX_INDEX_BYTES:
+                    raise ValueError(f"index file '{name}' exceeds {MAX_INDEX_BYTES} byte limit")
+                chunks.append(chunk)
+        return b"".join(chunks)
     if url.startswith("file://"):
         p = url[7:]
         base = Path(p[1:] if re.match(r"^/[A-Za-z]:", p) else p)
     else:
         base = Path(url)
-    return (base / name).read_bytes()
+    fp = base / name
+    if fp.stat().st_size > MAX_INDEX_BYTES:
+        raise ValueError(f"index file '{name}' exceeds {MAX_INDEX_BYTES} byte limit")
+    return fp.read_bytes()
 
 
 def _signed_date(tc: str | None) -> str | None:
@@ -76,14 +114,32 @@ def load_keys(paths: list[Path]) -> list[PublicKey]:
 class IndexClient:
     def __init__(self, cache_dir: Path, sources: list[IndexSource]):
         self.cache_dir = cache_dir
-        self.sources = sources
-        self.states: dict[str, IndexState] = {s.name: IndexState(source=s.url) for s in sources}
-        for s in sources:  # last verified copy
-            f = cache_dir / f"{s.name}.json"
+        valid_sources: list[IndexSource] = []
+        for s in sources:
+            try:
+                validate_index_name(s.name, allow_official=s.official)
+            except ValueError as e:
+                log.warning("ignoring index source with invalid name %r: %s", s.name, e)
+                continue
+            valid_sources.append(s)
+        self.sources = valid_sources
+        self.states: dict[str, IndexState] = {s.name: IndexState(source=s.url) for s in valid_sources}
+        root = cache_dir.resolve()
+        for s in valid_sources:  # last verified copy
+            f = (cache_dir / f"{s.name}.json").resolve()
+            if not f.is_relative_to(root):
+                continue
             if f.is_file():
                 st = self.states[s.name]
-                cached = json.loads(f.read_text(encoding="utf-8"))
-                st.data, st.verified_at, st.trusted_comment = cached["data"], cached["verified_at"], cached.get("tc")
+                try:
+                    cached = json.loads(f.read_text(encoding="utf-8"))
+                    if not isinstance(cached, dict) or not isinstance(cached.get("data"), dict):
+                        raise ValueError("invalid cached index payload")
+                    st.data, st.verified_at, st.trusted_comment = (
+                        cached["data"], cached.get("verified_at"), cached.get("tc")
+                    )
+                except (OSError, ValueError, TypeError, KeyError) as e:
+                    log.warning("ignoring corrupt cached index %s: %s", f, e)
 
     def refresh(self) -> dict[str, IndexState]:
         """Try each URL of a source in order; the first index that downloads and verifies wins. A mirror can't change
@@ -118,7 +174,10 @@ class IndexClient:
                 st.data, st.verified_at, st.error, st.trusted_comment = data, time.time(), None, tc
                 st.source = url
                 self.cache_dir.mkdir(parents=True, exist_ok=True)
-                (self.cache_dir / f"{s.name}.json").write_text(json.dumps(
+                cache_path = (self.cache_dir / f"{s.name}.json").resolve()
+                if not cache_path.is_relative_to(self.cache_dir.resolve()):
+                    raise ValueError(f"invalid cache path for index '{s.name}'")
+                cache_path.write_text(json.dumps(
                     {"data": data, "verified_at": st.verified_at, "tc": tc, "source": url}), encoding="utf-8")
                 break
             else:

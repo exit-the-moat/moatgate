@@ -21,6 +21,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..env_util import clean_subprocess_env
+
 log = logging.getLogger("moatgate.fetch")
 SKIP_DIRS = {".git", "__pycache__", ".venv", "node_modules", ".pytest_cache"}
 
@@ -31,7 +33,7 @@ class FetchError(Exception):
 
 def _git(*args: str, cwd: Path | None = None) -> str:
     p = subprocess.run(["git", *args], cwd=str(cwd) if cwd else None, capture_output=True, timeout=600,
-                       env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                       env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"}))
     if p.returncode:
         raise FetchError(f"git {' '.join(args)}: {p.stderr.decode(errors='replace').strip()[-400:]}")
     return p.stdout.decode(errors="replace")
@@ -42,19 +44,24 @@ def tree_hash_git(repo: Path, commit: str) -> str:
     for row in _git("ls-tree", "-r", "--full-tree", commit, cwd=repo).splitlines():
         meta, path = row.split("\t", 1)
         mode, typ, sha = meta.split()
+        if mode == "120000":
+            raise FetchError(f"symlinks are not permitted in plugin repositories: {path}")
         if typ != "blob":
             continue
-        blob = subprocess.run(["git", "cat-file", "blob", sha], cwd=str(repo), capture_output=True, check=True).stdout
+        blob = subprocess.run(["git", "cat-file", "blob", sha], cwd=str(repo), capture_output=True, check=True,
+                              env=clean_subprocess_env({"GIT_TERMINAL_PROMPT": "0"})).stdout
         lines.append(f"{path}\0{hashlib.sha256(blob).hexdigest()}\n")
     return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
 
 
 def tree_hash_dir(root: Path) -> str:
     lines = []
-    for dp, dns, fns in os.walk(root):
-        dns[:] = [d for d in dns if d not in SKIP_DIRS]
+    for dp, dns, fns in os.walk(root, followlinks=False):
+        dns[:] = [d for d in dns if d not in SKIP_DIRS and not (Path(dp) / d).is_symlink()]
         for fn in fns:
             p = Path(dp) / fn
+            if p.is_symlink():
+                continue
             rel = p.relative_to(root).as_posix()
             lines.append(f"{rel}\0{hashlib.sha256(p.read_bytes()).hexdigest()}\n")
     return hashlib.sha256("".join(sorted(lines)).encode()).hexdigest()
@@ -74,10 +81,12 @@ class Fetched:
 
 
 def fetch_git(repo_url: str, commit: str, dest: Path, expect_tree: str | None) -> Fetched:
+    if not repo_url or repo_url.startswith("-"):
+        raise FetchError(f"invalid repository URL: {repo_url!r}")
     if dest.exists():
         shutil.rmtree(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
-    _git("clone", "--quiet", "--no-checkout", repo_url, str(dest))
+    _git("clone", "--quiet", "--no-checkout", "--", repo_url, str(dest))
     _git("-c", "advice.detachedHead=false", "checkout", "--quiet", commit, cwd=dest)
     head = _git("rev-parse", "HEAD", cwd=dest).strip()
     if head != commit:
@@ -130,10 +139,12 @@ def diff_trees(old: Path | None, new: Path) -> dict:
         if not root or not root.is_dir():
             return {}
         out = {}
-        for dp, dns, fns in os.walk(root):
-            dns[:] = [d for d in dns if d not in SKIP_DIRS]
+        for dp, dns, fns in os.walk(root, followlinks=False):
+            dns[:] = [d for d in dns if d not in SKIP_DIRS and not (Path(dp) / d).is_symlink()]
             for fn in fns:
                 p = Path(dp) / fn
+                if p.is_symlink():
+                    continue
                 out[p.relative_to(root).as_posix()] = hashlib.sha256(p.read_bytes()).hexdigest()
         return out
     a, b = files(old), files(new)

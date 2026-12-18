@@ -22,8 +22,12 @@ class LoginBody(BaseModel):
 @router.post("/auth/login")
 async def login(body: LoginBody, request: Request, response: Response):
     store = request.app.state.auth
+    client_ip = request.client.host if request.client else "unknown"
+    buckets = (f"login:user:{body.username}", f"login:ip:{client_ip}:{body.username}")
+    store.check_auth_throttle(*buckets)
     role = store.check_password(body.password, username=body.username)
     if not role:
+        store.record_auth_failure(*buckets)
         request.app.state.db.event("auth.login_failed", {"username": body.username})
         raise APIError(401, "authentication_error", "wrong username or password")
     st = store.totp_status(body.username)
@@ -36,8 +40,10 @@ async def login(body: LoginBody, request: Request, response: Response):
                 extra={"totp_required": True},
             )
         if not store.verify_user_totp(body.username, body.totp_code):
+            store.record_auth_failure(*buckets)
             request.app.state.db.event("auth.totp_failed", {"username": body.username})
             raise APIError(401, "authentication_error", "invalid authenticator or recovery code")
+    store.clear_auth_failures(*buckets)
     tok = store.new_session(body.username)
     response.set_cookie(SESSION_COOKIE, tok, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
                         secure=request.url.scheme == "https", path="/")
@@ -57,7 +63,7 @@ async def logout(request: Request, response: Response):
 
 @router.get("/auth/me")
 async def me(request: Request, p: Principal = Depends(get_principal)):
-    st = request.app.state.auth.totp_status(p.name)
+    st = request.app.state.auth.totp_status(p.name) if p.via == "session" else {"enabled": False}
     return {"kind": p.kind, "name": p.name, "role": p.role, "is_admin": p.is_admin,
             "via": p.via, "key_id": p.key_id, "totp_enabled": st["enabled"]}
 
@@ -73,6 +79,8 @@ class TotpDisableBody(BaseModel):
 
 @router.get("/auth/totp")
 async def totp_status(request: Request, p: Principal = Depends(get_principal)):
+    if p.via != "session":
+        return {"enabled": False, "has_pending": False, "recovery_remaining": 0}
     return request.app.state.auth.totp_status(p.name)
 
 
@@ -87,14 +95,32 @@ async def totp_setup(request: Request, p: Principal = Depends(get_principal)):
 async def totp_enable(body: TotpEnableBody, request: Request, p: Principal = Depends(get_principal)):
     if p.via != "session":
         raise APIError(400, "invalid_request_error", "TOTP setup requires a user session")
-    return request.app.state.auth.totp_confirm_enable(p.name, body.code)
+    store = request.app.state.auth
+    bucket = f"totp:{p.name}"
+    store.check_auth_throttle(bucket)
+    try:
+        res = store.totp_confirm_enable(p.name, body.code)
+        store.clear_auth_failures(bucket)
+        return res
+    except APIError:
+        store.record_auth_failure(bucket)
+        raise
 
 
 @router.post("/auth/totp/disable")
 async def totp_disable(body: TotpDisableBody, request: Request, p: Principal = Depends(get_principal)):
     if p.via != "session":
         raise APIError(400, "invalid_request_error", "TOTP disable requires a user session")
-    return request.app.state.auth.totp_disable(p.name, body.password, body.code)
+    store = request.app.state.auth
+    bucket = f"totp:{p.name}"
+    store.check_auth_throttle(bucket)
+    try:
+        res = store.totp_disable(p.name, body.password, body.code)
+        store.clear_auth_failures(bucket)
+        return res
+    except APIError:
+        store.record_auth_failure(bucket)
+        raise
 
 
 @router.delete("/users/{username}/totp")
@@ -165,10 +191,10 @@ class KeyBody(BaseModel):
 
 
 class KeyPatch(BaseModel):
-    name: str | None = None
+    name: str | None = Field(default=None, min_length=1, max_length=80)
     scopes: dict[str, Any] | None = None
     claude_aliases: dict[str, Any] | None = None
-    rate_limit_rpm: int | None = None
+    rate_limit_rpm: int | None = Field(default=None, ge=1)
     expires: float | None = None
 
 
@@ -187,8 +213,16 @@ async def create_key(body: KeyBody, request: Request, p: Principal = Depends(req
 
 @router.patch("/keys/{kid}")
 async def patch_key(kid: str, body: KeyPatch, request: Request, p: Principal = Depends(require_admin)):
+    store = request.app.state.auth
     try:
-        return request.app.state.auth.update_key(kid, **body.model_dump())
+        existing = store.key_info(kid)
+    except KeyError:
+        raise APIError(404, "not_found_error", f"key '{kid}' not found")
+    patch_data = body.model_dump(exclude_unset=True)
+    if "scopes" in patch_data and patch_data["scopes"] is not None:
+        _check_hosted_service_guardrail(request, existing["owner"], patch_data["scopes"])
+    try:
+        return store.update_key(kid, **patch_data)
     except KeyError:
         raise APIError(404, "not_found_error", f"key '{kid}' not found")
 
@@ -238,7 +272,9 @@ async def create_user(body: UserCreateBody, request: Request, p: Principal = Dep
 
 @router.patch("/users/{username}")
 async def patch_user(username: str, body: UserPatchBody, request: Request, p: Principal = Depends(require_admin)):
-    return request.app.state.auth.update_user(username, **body.model_dump())
+    if body.role is not None and body.role != "admin":
+        _check_hosted_service_guardrail(request, username, {"admin": False})
+    return request.app.state.auth.update_user(username, **body.model_dump(exclude_unset=True))
 
 
 @router.delete("/users/{username}")

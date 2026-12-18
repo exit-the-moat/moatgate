@@ -38,6 +38,46 @@ async def state(request: Request, p: Principal = Depends(require_admin)):
     }
 
 
+@router.get("/state/me")
+async def state_me(request: Request, p: Principal = Depends(get_principal)):
+    """Minimal safe state view for non-admin authenticated UI users (Playground / Outputs)."""
+    c = core(request)
+    ctl = c.controller
+    instances = []
+    for i in ctl.actual.values():
+        allowed = [n for n in i.model_names if p.allows_model(n, i.plugin.manifest.modality)]
+        if not allowed:
+            continue
+        instances.append({
+            "key": i.key, "plugin": i.plugin.id, "display_name": i.plugin.manifest.display_name,
+            "modality": i.plugin.manifest.modality, "topology": i.topology.name, "cards": i.cards,
+            "state": i.state, "phase": i.phase, "progress": round(i.progress, 3), "detail": "",
+            "model_names": allowed, "api": i.plugin.manifest.api,
+            "inflight": i.inflight, "waiting": i.waiting,
+            "max_concurrency": i.topology.max_concurrency, "context": i.topology.context,
+        })
+    plugins = []
+    for pl in c.registry.plugins.values():
+        allowed = [n for n in pl.manifest.model_names if p.allows_model(n, pl.manifest.modality)]
+        if not allowed:
+            continue
+        s = pl.summary()
+        s["model_names"] = allowed
+        s.pop("path", None)
+        plugins.append(s)
+    return {
+        "fake": c.settings.fake,
+        "inventory": {"cards": [], "links": [], "host_cpu_threads": 0, "host_ram_gb": 0,
+                      "fake": c.settings.fake, "source": "", "warnings": [], "linked_groups": []},
+        "instances": instances,
+        "current_plan": None,
+        "last_plan": None,
+        "switch": None,
+        "plugins": plugins,
+        "plugin_errors": [],
+    }
+
+
 @router.get("/inventory")
 async def inventory(request: Request, p: Principal = Depends(require_admin)):
     return core(request).inventory().to_dict()
@@ -51,7 +91,12 @@ class InventoryOverride(BaseModel):
 @router.put("/inventory/override")
 async def set_override(body: InventoryOverride, request: Request, p: Principal = Depends(require_admin)):
     c = core(request)
-    o = {k: v for k, v in body.model_dump().items() if v is not None}
+    existing_raw = c.db.get_meta("inventory_override")
+    existing = json.loads(existing_raw) if existing_raw else {}
+    o = dict(existing)
+    for k, v in body.model_dump(exclude_unset=True).items():
+        if v is not None:
+            o[k] = v
     c.db.set_meta("inventory_override", json.dumps(o))
     c.db.event("inventory.override", o, p.name)
     return c.refresh_inventory().to_dict()
@@ -358,15 +403,15 @@ async def set_model_settings(name: str, body: ModelSettings, request: Request, p
 @router.get("/telemetry")
 async def telemetry(request: Request, p: Principal = Depends(require_admin)):
     """Telemetry snapshot: card state/hwmon sensors (no invented fake numbers), host stats, and runner metrics."""
-    from ..control.inventory import _read_hwmon_sensors
+    from ..control.inventory import _read_hwmon_sensors, match_hwmon_to_cards
     c = core(request)
     inv = c.inventory()
     now = time.time()
-    hwmon = [] if c.settings.fake else _read_hwmon_sensors()
+    hwmon_map = {} if c.settings.fake else match_hwmon_to_cards([card.index for card in inv.cards], _read_hwmon_sensors())
     cards = []
-    for idx, card in enumerate(inv.cards):
+    for card in inv.cards:
         busy = any(card.index in i.cards for i in c.controller.actual.values())
-        hm = hwmon[idx] if idx < len(hwmon) else {}
+        hm = hwmon_map.get(card.index, {})
         temp_c = None if c.settings.fake else (card.temp_c if card.temp_c is not None else hm.get("temp_c"))
         power_w = None if c.settings.fake else hm.get("power_w")
         cards.append({"index": card.index, "temp_c": temp_c, "power_w": power_w, "busy": busy,
@@ -495,16 +540,34 @@ def _output_row(r, base_url: str, outputs_dir) -> dict:
     }
 
 
+def _require_write(p: Principal) -> None:
+    if not p.can_write:
+        raise APIError(403, "permission_error", "viewer role is read-only")
+
+
+def _check_owner(r, p: Principal, label: str) -> None:
+    if not p.is_admin and r["principal"] != p.owner_id:
+        raise APIError(403, "permission_error", f"not allowed to access this {label}")
+
+
 @router.get("/outputs")
 async def list_outputs(request: Request, kind: str | None = None, limit: int = 100,
                        p: Principal = Depends(get_principal)):
     c = core(request)
     base = str(request.base_url).rstrip("/")
-    if kind:
-        rows = c.db.all("SELECT * FROM outputs WHERE kind=? ORDER BY created DESC LIMIT ?",
-                        (kind, min(max(1, limit), 500)))
+    lim = min(max(1, limit), 500)
+    if p.is_admin:
+        if kind:
+            rows = c.db.all("SELECT * FROM outputs WHERE kind=? ORDER BY created DESC LIMIT ?", (kind, lim))
+        else:
+            rows = c.db.all("SELECT * FROM outputs ORDER BY created DESC LIMIT ?", (lim,))
     else:
-        rows = c.db.all("SELECT * FROM outputs ORDER BY created DESC LIMIT ?", (min(max(1, limit), 500),))
+        if kind:
+            rows = c.db.all("SELECT * FROM outputs WHERE kind=? AND principal=? ORDER BY created DESC LIMIT ?",
+                            (kind, p.owner_id, lim))
+        else:
+            rows = c.db.all("SELECT * FROM outputs WHERE principal=? ORDER BY created DESC LIMIT ?",
+                            (p.owner_id, lim))
     return {"data": [_output_row(r, base, c.settings.outputs_dir) for r in rows]}
 
 
@@ -514,9 +577,12 @@ class OutputPatchBody(BaseModel):
 
 @router.patch("/outputs/{out_id}")
 async def patch_output(out_id: str, body: OutputPatchBody, request: Request, p: Principal = Depends(get_principal)):
+    _require_write(p)
     c = core(request)
-    if not c.db.one("SELECT 1 FROM outputs WHERE id=?", (out_id,)):
+    r = c.db.one("SELECT * FROM outputs WHERE id=?", (out_id,))
+    if not r:
         raise APIError(404, "not_found_error", f"output '{out_id}' not found")
+    _check_owner(r, p, "output")
     c.db.execute("UPDATE outputs SET pinned=? WHERE id=?", (int(body.pinned), out_id))
     r = c.db.one("SELECT * FROM outputs WHERE id=?", (out_id,))
     base = str(request.base_url).rstrip("/")
@@ -526,10 +592,12 @@ async def patch_output(out_id: str, body: OutputPatchBody, request: Request, p: 
 @router.delete("/outputs/{out_id}")
 async def delete_output(out_id: str, request: Request, p: Principal = Depends(get_principal)):
     from pathlib import Path
+    _require_write(p)
     c = core(request)
     r = c.db.one("SELECT * FROM outputs WHERE id=?", (out_id,))
     if not r:
         raise APIError(404, "not_found_error", f"output '{out_id}' not found")
+    _check_owner(r, p, "output")
     for p_str in (r["path"], r["poster_path"]):
         if not p_str:
             continue
@@ -550,11 +618,19 @@ class ConversationBody(BaseModel):
 
 @router.get("/conversations")
 async def list_conversations(request: Request, limit: int = 100, p: Principal = Depends(get_principal)):
-    rows = core(request).db.all(
-        "SELECT id,title,model,system_prompt,messages_json,principal,created,updated "
-        "FROM conversations ORDER BY updated DESC LIMIT ?",
-        (min(max(1, limit), 300),),
-    )
+    lim = min(max(1, limit), 300)
+    if p.is_admin:
+        rows = core(request).db.all(
+            "SELECT id,title,model,system_prompt,messages_json,principal,created,updated "
+            "FROM conversations ORDER BY updated DESC LIMIT ?",
+            (lim,),
+        )
+    else:
+        rows = core(request).db.all(
+            "SELECT id,title,model,system_prompt,messages_json,principal,created,updated "
+            "FROM conversations WHERE principal=? ORDER BY updated DESC LIMIT ?",
+            (p.owner_id, lim),
+        )
     return {"data": [{
         "id": r["id"], "title": r["title"], "model": r["model"], "system_prompt": r["system_prompt"],
         "message_count": len(json.loads(r["messages_json"] or "[]")),
@@ -565,15 +641,17 @@ async def list_conversations(request: Request, limit: int = 100, p: Principal = 
 @router.post("/conversations", status_code=201)
 async def create_conversation(body: ConversationBody, request: Request, p: Principal = Depends(get_principal)):
     import uuid
+    _require_write(p)
     cid = f"conv_{uuid.uuid4().hex[:12]}"
     now = time.time()
+    owner = p.owner_id
     core(request).db.execute(
         "INSERT INTO conversations(id,title,model,system_prompt,messages_json,principal,created,updated) "
         "VALUES(?,?,?,?,?,?,?,?)",
-        (cid, body.title[:200], body.model, body.system_prompt, json.dumps(body.messages), p.name, now, now),
+        (cid, body.title[:200], body.model, body.system_prompt, json.dumps(body.messages), owner, now, now),
     )
     return {"id": cid, "title": body.title[:200], "model": body.model, "system_prompt": body.system_prompt,
-            "messages": body.messages, "principal": p.name, "created": now, "updated": now}
+            "messages": body.messages, "principal": owner, "created": now, "updated": now}
 
 
 @router.get("/conversations/{cid}")
@@ -581,6 +659,7 @@ async def get_conversation(cid: str, request: Request, p: Principal = Depends(ge
     r = core(request).db.one("SELECT * FROM conversations WHERE id=?", (cid,))
     if not r:
         raise APIError(404, "not_found_error", f"conversation '{cid}' not found")
+    _check_owner(r, p, "conversation")
     return {
         "id": r["id"], "title": r["title"], "model": r["model"], "system_prompt": r["system_prompt"],
         "messages": json.loads(r["messages_json"] or "[]"),
@@ -591,9 +670,12 @@ async def get_conversation(cid: str, request: Request, p: Principal = Depends(ge
 @router.put("/conversations/{cid}")
 async def update_conversation(cid: str, body: ConversationBody, request: Request,
                               p: Principal = Depends(get_principal)):
+    _require_write(p)
     c = core(request)
-    if not c.db.one("SELECT 1 FROM conversations WHERE id=?", (cid,)):
+    r = c.db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    if not r:
         raise APIError(404, "not_found_error", f"conversation '{cid}' not found")
+    _check_owner(r, p, "conversation")
     now = time.time()
     c.db.execute(
         "UPDATE conversations SET title=?, model=?, system_prompt=?, messages_json=?, updated=? WHERE id=?",
@@ -605,5 +687,11 @@ async def update_conversation(cid: str, body: ConversationBody, request: Request
 
 @router.delete("/conversations/{cid}")
 async def delete_conversation(cid: str, request: Request, p: Principal = Depends(get_principal)):
-    core(request).db.execute("DELETE FROM conversations WHERE id=?", (cid,))
+    _require_write(p)
+    c = core(request)
+    r = c.db.one("SELECT * FROM conversations WHERE id=?", (cid,))
+    if not r:
+        raise APIError(404, "not_found_error", f"conversation '{cid}' not found")
+    _check_owner(r, p, "conversation")
+    c.db.execute("DELETE FROM conversations WHERE id=?", (cid,))
     return {"deleted": cid}

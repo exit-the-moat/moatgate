@@ -150,13 +150,15 @@ class StorageManager:
     def delete_weight(self, model_id: str, principal: str) -> dict:
         if "\\" in model_id or ".." in model_id or model_id.startswith("/"):
             raise APIError(400, "invalid_request_error", "invalid model id")
-        active_models, _, _ = self._active_refs()
-        if model_id in active_models:
-            raise APIError(409, "invalid_request_error", f"weights '{model_id}' are used by the active plan")
         root = self.core.settings.models_dir.resolve()
         target = (self.core.settings.models_dir / model_id).resolve()
         if target == root or not target.is_relative_to(root):
             raise APIError(400, "invalid_request_error", "invalid model id")
+        active_models, _, _ = self._active_refs()
+        for am in active_models:
+            active_path = (self.core.settings.models_dir / am).resolve()
+            if target == active_path or target.is_relative_to(active_path) or active_path.is_relative_to(target):
+                raise APIError(409, "invalid_request_error", f"weights '{model_id}' are used by the active plan")
         if not target.exists():
             raise APIError(404, "not_found_error", f"weights '{model_id}' not found")
         freed, _ = _dir_size_bytes(target)
@@ -165,9 +167,15 @@ class StorageManager:
         return {"deleted": model_id, "freed_bytes": freed}
 
     def delete_cache(self, cache_name: str, principal: str) -> dict:
-        if "/" in cache_name or "\\" in cache_name or ".." in cache_name:
+        if not cache_name or "/" in cache_name or "\\" in cache_name or ".." in cache_name:
             raise APIError(400, "invalid_request_error", "invalid cache name")
-        target = self.core.settings.cache_dir / cache_name
+        _, active_plugins, _ = self._active_refs()
+        if cache_name in active_plugins:
+            raise APIError(409, "invalid_request_error", f"cache '{cache_name}' belongs to an active plugin")
+        root = self.core.settings.cache_dir.resolve()
+        target = (self.core.settings.cache_dir / cache_name).resolve()
+        if target == root or not target.is_relative_to(root):
+            raise APIError(400, "invalid_request_error", "invalid cache name")
         if not target.exists():
             raise APIError(404, "not_found_error", f"cache '{cache_name}' not found")
         freed, _ = _dir_size_bytes(target)
@@ -188,12 +196,13 @@ class StorageManager:
                 if not p_str:
                     continue
                 p = Path(p_str)
-                if p.is_file():
-                    try:
-                        freed += p.stat().st_size
-                        p.unlink()
-                    except OSError:
-                        pass
+                for fp in (p, p.with_name(p.name + ".meta.json")):
+                    if fp.is_file():
+                        try:
+                            freed += fp.stat().st_size
+                            fp.unlink()
+                        except OSError:
+                            pass
             self.core.db.execute("DELETE FROM outputs WHERE id=?", (row["id"],))
             deleted += 1
         self.core.db.event("storage.prune_outputs", {"deleted": deleted, "freed_bytes": freed}, principal)

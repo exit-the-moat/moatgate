@@ -10,6 +10,7 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..env_util import clean_subprocess_env
 from ..errors import APIError
 
 if TYPE_CHECKING:
@@ -115,8 +116,7 @@ class PluginBuilder:
             )
             return {"id": bid, "ok": False, "status": "failed", "error": err, "log_path": str(log_path)}
 
-        env = dict(os.environ)
-        env.update({
+        env = clean_subprocess_env({
             "MOATGATE_PLUGIN_DIR": str(plugin_dir),
             "MOATGATE_RUNTIME_DIR": str(runtime_dir),
             "MOATGATE_CACHE_DIR": str(self.core.settings.cache_dir / pid),
@@ -139,7 +139,7 @@ class PluginBuilder:
                 except asyncio.TimeoutError:
                     proc.kill()
                     await proc.wait()
-                    err = f"build timed out after {manifest.build.timeout_minutes} minutes"
+                    err = f"build timed out after {timeout_min} minutes"
                     self.core.db.execute(
                         "UPDATE builds SET status='failed', finished=?, error=? WHERE id=?",
                         (time.time(), err, bid),

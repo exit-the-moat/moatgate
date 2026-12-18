@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import math
+import os
 import time
 import uuid
 from typing import Any
@@ -17,6 +19,30 @@ from .router import Gateway, Target, model_settings
 from .toolparse import StreamParser, parse_text
 
 WARN = "moatgate-warning"
+MAX_UPLOAD_BYTES = int(os.environ.get("MOATGATE_MAX_UPLOAD_BYTES", str(100 * 1024 * 1024)))
+
+
+def _finite_number(val: Any, field: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        raise APIError(400, "invalid_request_error", f"'{field}' must be a finite number", param=field)
+    f = float(val)
+    if not math.isfinite(f):
+        raise APIError(400, "invalid_request_error", f"'{field}' must be a finite number", param=field)
+    return f
+
+
+async def _read_upload_limited(up: Any, max_bytes: int = MAX_UPLOAD_BYTES) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await up.read(1 << 20)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise APIError(413, "request_too_large", f"uploaded file exceeds {max_bytes} byte limit")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 def gw(request: Request) -> Gateway:
@@ -48,6 +74,17 @@ def warn_headers(warnings: list[str]) -> dict[str, str]:
 
 def apply_sampling(body: dict, t: Target, policy: str, warnings: list[str]) -> None:
     """Per-model sampling limits (plan section 5): reject with a clear 400, or clamp + warning header."""
+    if body.get("temperature") is not None:
+        body["temperature"] = _finite_number(body["temperature"], "temperature")
+    if body.get("top_p") is not None:
+        tp = _finite_number(body["top_p"], "top_p")
+        if not (0.0 <= tp <= 1.0):
+            raise APIError(400, "invalid_request_error", "'top_p' must be between 0 and 1", param="top_p")
+        body["top_p"] = tp
+    if body.get("top_k") is not None:
+        tk = body["top_k"]
+        if isinstance(tk, bool) or not isinstance(tk, int) or tk < 0:
+            raise APIError(400, "invalid_request_error", "'top_k' must be a non-negative integer", param="top_k")
     rng = t.plugin.manifest.sampling.temperature
     if not rng:
         return
@@ -55,28 +92,38 @@ def apply_sampling(body: dict, t: Target, policy: str, warnings: list[str]) -> N
     temp = body.get("temperature")
     if temp is None:
         body["temperature"] = lo  # a runner may default to 1.0 and reject it (df_server.py)
-    elif not (lo <= float(temp) <= hi):
+    elif not (lo <= temp <= hi):
         what = "greedy only (temperature 0)" if hi == 0 else f"temperature {lo}-{hi}"
         if policy == "reject":
             raise APIError(400, "invalid_request_error", f"model '{t.name}' supports {what}; got temperature {temp}",
                            param="temperature")
-        body["temperature"] = min(max(float(temp), lo), hi)
+        body["temperature"] = min(max(temp, lo), hi)
         warnings.append(f"temperature {temp} forced to {body['temperature']} ({t.name} is {what})")
     if hi == 0:
         for k in ("top_p", "top_k"):
             if k in body:
-                if policy == "reject" and k == "top_p" and body[k] not in (None, 1, 1.0):
-                    raise APIError(400, "invalid_request_error", f"model '{t.name}' is greedy only; {k} is not "
-                                                                 "supported", param=k)
+                val = body[k]
+                if policy == "reject":
+                    if k == "top_p" and val not in (None, 1, 1.0):
+                        raise APIError(400, "invalid_request_error",
+                                       f"model '{t.name}' is greedy only; {k} is not supported", param=k)
+                    if k == "top_k" and val not in (None, 0, 1):
+                        raise APIError(400, "invalid_request_error",
+                                       f"model '{t.name}' is greedy only; {k} is not supported", param=k)
                 body.pop(k)
-                warnings.append(f"{k} ignored (greedy only)")
+                if val is not None:
+                    warnings.append(f"{k} ignored (greedy only)")
 
 
 def cap_tokens(body: dict, t: Target, field: str = "max_tokens") -> None:
-    topo = t.instance.topology
-    cap = topo.max_output_tokens or topo.context
-    if cap and body.get(field) and body[field] > cap:
-        body[field] = cap
+    if field in body and body[field] is not None:
+        val = body[field]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise APIError(400, "invalid_request_error", f"'{field}' must be a positive integer", param=field)
+        topo = t.instance.topology
+        cap = topo.max_output_tokens or topo.context
+        if cap and val > cap:
+            body[field] = cap
 
 
 # ---------------------------------------------------------------------------------------------------- chat
@@ -247,7 +294,7 @@ async def transcriptions(request: Request, p: Principal = Depends(get_principal)
         if k != "file":
             data.setdefault(k, []).append(str(v))
     data["model"] = [t.name]
-    content = await up.read()
+    content = await _read_upload_limited(up)
     files = {"file": (up.filename or "audio", content, up.content_type or "application/octet-stream")}
     inst = t.instance
     if (data.get("stream") or ["false"])[0].lower() in ("true", "1"):
@@ -347,7 +394,7 @@ async def images(request: Request, p: Principal = Depends(get_principal)):
     extra = body.get("extra") or {}
     return JSONResponse(_save_image_outputs(
         resp.json(), g, base, fmt, model=t.name, prompt=body.get("prompt", ""),
-        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.name, kind="image",
+        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.owner_id, kind="image",
     ))
 
 
@@ -359,7 +406,7 @@ async def image_edits(request: Request, p: Principal = Depends(get_principal)):
         images_b64: list[str] = []
         for k, v in form.multi_items():
             if hasattr(v, "read"):
-                raw = await v.read()
+                raw = await _read_upload_limited(v)
                 if k in ("image", "image[]", "images"):
                     images_b64.append(base64.b64encode(raw).decode("ascii"))
                 elif k == "mask":
@@ -394,12 +441,14 @@ async def image_edits(request: Request, p: Principal = Depends(get_principal)):
     extra = body.get("extra") or {}
     return JSONResponse(_save_image_outputs(
         resp.json(), g, base, fmt, model=t.name, prompt=body.get("prompt", ""),
-        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.name, kind="image_edit",
+        plugin_id=t.plugin.id, seed=extra.get("seed", body.get("seed")), principal=p.owner_id, kind="image_edit",
     ))
 
 
 # ---------------------------------------------------------------------------------------------------- video & music jobs
 async def _submit_job(kind: str, request: Request, p: Principal):
+    if not p.can_write:
+        raise APIError(403, "permission_error", "viewer role is read-only")
     ct = (request.headers.get("content-type") or "").lower()
     if "multipart/form-data" in ct:
         form = await request.form()
@@ -407,7 +456,7 @@ async def _submit_job(kind: str, request: Request, p: Principal):
         refs_b64: list[str] = []
         for k, v in form.multi_items():
             if hasattr(v, "read"):
-                raw = await v.read()
+                raw = await _read_upload_limited(v)
                 b64 = base64.b64encode(raw).decode("ascii")
                 if k in ("refs", "images", "image[]", "ref", "input_images"):
                     refs_b64.append(b64)
@@ -440,8 +489,19 @@ async def _submit_job(kind: str, request: Request, p: Principal):
     t = await g.resolve(model, p, kind, route)
     body["model"] = t.name
     base = str(request.base_url).rstrip("/")
-    job = g.core.jobs.submit(kind, t.name, body, t, p.name, base)
+    job = g.core.jobs.submit(kind, t.name, body, t, p.owner_id, base)
     return JSONResponse(job, status_code=202)
+
+
+def _check_job_access(job: dict | None, kind: str, job_id: str, p: Principal) -> dict:
+    if not job:
+        raise APIError(404, "not_found_error", f"{kind} job '{job_id}' not found")
+    if not p.is_admin:
+        if job.get("principal") != p.owner_id:
+            raise APIError(403, "permission_error", f"not allowed to access {kind} job '{job_id}'")
+        if not p.allows_model(job["model"], kind):
+            raise APIError(403, "permission_error", f"this API key is not allowed to use model '{job['model']}'")
+    return job
 
 
 async def create_video(request: Request, p: Principal = Depends(get_principal)):
@@ -449,17 +509,23 @@ async def create_video(request: Request, p: Principal = Depends(get_principal)):
 
 
 async def list_videos(request: Request, limit: int = 50, p: Principal = Depends(get_principal)):
-    return {"object": "list", "data": gw(request).core.jobs.list("video", limit=min(max(1, limit), 200))}
+    rows = gw(request).core.jobs.list("video", limit=min(max(1, limit), 200),
+                                      principal=None if p.is_admin else p.owner_id)
+    if not p.is_admin:
+        rows = [j for j in rows if p.allows_model(j["model"], "video")]
+    return {"object": "list", "data": rows}
 
 
 async def get_video(job_id: str, request: Request, p: Principal = Depends(get_principal)):
     job = gw(request).core.jobs.get(job_id, "video")
-    if not job:
-        raise APIError(404, "not_found_error", f"video job '{job_id}' not found")
-    return job
+    return _check_job_access(job, "video", job_id, p)
 
 
 async def delete_video(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    if not p.can_write:
+        raise APIError(403, "permission_error", "viewer role is read-only")
+    job = gw(request).core.jobs.get(job_id, "video")
+    _check_job_access(job, "video", job_id, p)
     return gw(request).core.jobs.cancel(job_id, "video")
 
 
@@ -468,27 +534,63 @@ async def create_music(request: Request, p: Principal = Depends(get_principal)):
 
 
 async def list_music(request: Request, limit: int = 50, p: Principal = Depends(get_principal)):
-    return {"object": "list", "data": gw(request).core.jobs.list("music", limit=min(max(1, limit), 200))}
+    rows = gw(request).core.jobs.list("music", limit=min(max(1, limit), 200),
+                                      principal=None if p.is_admin else p.owner_id)
+    if not p.is_admin:
+        rows = [j for j in rows if p.allows_model(j["model"], "music")]
+    return {"object": "list", "data": rows}
 
 
 async def get_music(job_id: str, request: Request, p: Principal = Depends(get_principal)):
     job = gw(request).core.jobs.get(job_id, "music")
-    if not job:
-        raise APIError(404, "not_found_error", f"music job '{job_id}' not found")
-    return job
+    return _check_job_access(job, "music", job_id, p)
 
 
 async def delete_music(job_id: str, request: Request, p: Principal = Depends(get_principal)):
+    if not p.can_write:
+        raise APIError(403, "permission_error", "viewer role is read-only")
+    job = gw(request).core.jobs.get(job_id, "music")
+    _check_job_access(job, "music", job_id, p)
     return gw(request).core.jobs.cancel(job_id, "music")
 
 
 async def outputs(kind: str, name: str, request: Request, p: Principal = Depends(get_principal)):
+    from pathlib import Path
     from fastapi.responses import FileResponse
-    if kind not in ("images", "audio", "video") or "/" in name or "\\" in name or name.startswith("."):
+    if (
+        kind not in ("images", "audio", "video")
+        or "/" in name
+        or "\\" in name
+        or ".." in name
+        or name.startswith(".")
+        or name.endswith(".meta.json")
+    ):
         raise APIError(404, "not_found_error", "not found")
-    f = request.app.state.settings.outputs_dir / kind / name
-    if not f.is_file():
+    sub_dir = (request.app.state.settings.outputs_dir / kind).resolve()
+    f = (sub_dir / name).resolve()
+    if not f.is_relative_to(sub_dir) or not f.is_file():
         raise APIError(404, "not_found_error", "not found")
+    if not p.is_admin:
+        db = request.app.state.db
+        raw_path = str(request.app.state.settings.outputs_dir / kind / name)
+        res_path = str(f)
+        row = db.one(
+            "SELECT principal FROM outputs WHERE path IN (?, ?) OR poster_path IN (?, ?) LIMIT 1",
+            (raw_path, res_path, raw_path, res_path),
+        )
+        if not row:
+            # Fallback: scan matching basename only if path formatting differed (e.g., symlinked data_dir)
+            for cand in db.all("SELECT path, poster_path, principal FROM outputs"):
+                for cp in (cand["path"], cand["poster_path"]):
+                    if cp and Path(cp).resolve() == f:
+                        row = cand
+                        break
+                if row:
+                    break
+        if not row:
+            raise APIError(404, "not_found_error", "not found")
+        if row["principal"] != p.owner_id:
+            raise APIError(403, "permission_error", "not allowed to access this output")
     return FileResponse(f)
 
 

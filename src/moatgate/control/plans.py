@@ -237,7 +237,7 @@ def suggested_presets(reg: Registry, inv: Inventory, weights_ready=None, reserve
         by_mod.setdefault(p.manifest.modality, []).append(p)
     pack: list[Assignment] = []
     used: set[int] = set()
-    for mod in ("chat", "image", "audio_tts", "audio_stt", "music", "video"):
+    for mod in ("chat", "image", "tts", "stt", "music", "video"):
         for p in by_mod.get(mod, []):
             for t in sorted(p.manifest.topologies, key=lambda x: x.cards):
                 cards = _fit_cards(t.cards, t.links == "required", used)

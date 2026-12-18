@@ -55,17 +55,28 @@ def _text_of(content: Any) -> str:
 
 def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
     """Messages request -> internal chat request. Returns (request, context)."""
-    ctx: dict[str, Any] = {"thinking": False, "parse_tools": False, "stops": body.get("stop_sequences") or []}
+    stops = body.get("stop_sequences")
+    if stops is not None and (not isinstance(stops, list) or not all(isinstance(s, str) for s in stops)):
+        raise APIError(400, "invalid_request_error", "'stop_sequences' must be a list of strings", param="stop_sequences")
+    ctx: dict[str, Any] = {"thinking": False, "parse_tools": False, "stops": stops or []}
     m = t.plugin.manifest
     msgs: list[dict] = []
     sys_ = body.get("system")
-    if sys_:
+    if sys_ is not None:
         if isinstance(sys_, list):
-            for b in sys_:
-                if b.get("type") != "text":
-                    raise APIError(400, "invalid_request_error", "system blocks must be text")
-        msgs.append({"role": "system", "content": _text_of(sys_)})
-    for i, msg in enumerate(body["messages"]):
+            for idx_s, b in enumerate(sys_):
+                if not isinstance(b, dict) or b.get("type") != "text":
+                    raise APIError(400, "invalid_request_error", f"system.{idx_s} must be a text block", param="system")
+        elif not isinstance(sys_, str):
+            raise APIError(400, "invalid_request_error", "'system' must be a string or list of text blocks", param="system")
+        if sys_:
+            msgs.append({"role": "system", "content": _text_of(sys_)})
+    raw_msgs = body.get("messages")
+    if not isinstance(raw_msgs, list):
+        raise APIError(400, "invalid_request_error", "'messages' must be a list", param="messages")
+    for i, msg in enumerate(raw_msgs):
+        if not isinstance(msg, dict):
+            raise APIError(400, "invalid_request_error", f"messages.{i} must be an object", param="messages")
         role = msg.get("role")
         content = msg.get("content")
         if role == "system":
@@ -82,9 +93,11 @@ def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
         tool_calls: list[dict] = []
         reasoning: list[str] = []
         for j, b in enumerate(content):
+            if not isinstance(b, dict):
+                raise APIError(400, "invalid_request_error", f"messages.{i}.content.{j} must be an object")
             typ = b.get("type")
             if typ == "text":
-                texts.append(b.get("text", ""))
+                texts.append(str(b.get("text", "")))
             elif typ == "image":
                 if not m.vision:
                     raise APIError(400, "invalid_request_error", f"messages.{i}.content.{j}: model '{t.name}' is "
@@ -105,7 +118,7 @@ def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
                              "content": ("Error: " if b.get("is_error") else "") + (out or "")})
             elif typ in ("thinking", "redacted_thinking"):
                 if typ == "thinking":
-                    reasoning.append(b.get("thinking", ""))
+                    reasoning.append(str(b.get("thinking", "")))
             else:
                 raise APIError(400, "invalid_request_error", f"messages.{i}.content.{j}: unknown block type '{typ}'")
         if texts or tool_calls or (role == "assistant" and reasoning):
@@ -119,31 +132,50 @@ def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
     for k in ("temperature", "top_p", "top_k"):
         if k in body:
             req[k] = body[k]
-    tools = body.get("tools") or []
-    if tools:
+    tools = body.get("tools")
+    if tools is not None:
+        if not isinstance(tools, list):
+            raise APIError(400, "invalid_request_error", "'tools' must be a list", param="tools")
         oa_tools = []
-        for tl in tools:
+        for idx_t, tl in enumerate(tools):
+            if not isinstance(tl, dict):
+                raise APIError(400, "invalid_request_error", f"tools.{idx_t} must be an object", param="tools")
             if "input_schema" not in tl:
                 raise APIError(400, "invalid_request_error", f"tool '{tl.get('name', tl.get('type'))}': server tools "
                                                              "and schema-less Anthropic-defined tools are not supported")
+            if not isinstance(tl.get("name"), str) or not tl["name"]:
+                raise APIError(400, "invalid_request_error", f"tools.{idx_t}.name must be a string", param="tools")
             if tl.get("strict"):
                 warnings.append(f"tool '{tl['name']}': strict is best effort (no constrained decoding)")
             oa_tools.append({"type": "function", "function": {"name": tl["name"], "description":
                                                               tl.get("description", ""),
                                                               "parameters": tl["input_schema"]}})
-        req["tools"] = oa_tools
-        ctx["parse_tools"] = m.tool_parser != "none"
-    tc = body.get("tool_choice") or {}
+        if oa_tools:
+            req["tools"] = oa_tools
+            ctx["parse_tools"] = m.tool_parser != "none"
+    tc = body.get("tool_choice")
+    if tc is not None and not isinstance(tc, dict):
+        raise APIError(400, "invalid_request_error", "'tool_choice' must be an object", param="tool_choice")
+    tc = tc or {}
     if tc.get("type") == "none":
         ctx["parse_tools"] = False
     elif tc.get("type") in ("any", "tool"):
+        if tc.get("type") == "tool" and not tc.get("name"):
+            raise APIError(400, "invalid_request_error", "tool_choice.name is required when type is 'tool'", param="tool_choice")
         need = f"the tool '{tc['name']}'" if tc.get("type") == "tool" else "one of the tools"
         msgs.insert(0, {"role": "system", "content": f"You must call {need} in this reply."})
         warnings.append("tool_choice any/tool is best effort (instruction only, no forced decoding)")
     if tc.get("disable_parallel_tool_use"):
         warnings.append("disable_parallel_tool_use is best effort")
-    th = body.get("thinking") or {}
-    effort = (body.get("output_config") or {}).get("effort")
+    th = body.get("thinking")
+    if th is not None and not isinstance(th, dict):
+        raise APIError(400, "invalid_request_error", "'thinking' must be an object", param="thinking")
+    th = th or {}
+    oc = body.get("output_config")
+    if oc is not None and not isinstance(oc, dict):
+        raise APIError(400, "invalid_request_error", "'output_config' must be an object", param="output_config")
+    oc = oc or {}
+    effort = oc.get("effort")
     if th.get("type") in ("enabled", "adaptive", "between_tools"):
         ctx["thinking"] = True
     if effort == "low":
@@ -154,7 +186,7 @@ def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
         req["chat_template_kwargs"] = {"enable_thinking": ctx["thinking"]}
         if th.get("budget_tokens"):
             warnings.append("thinking.budget_tokens ignored")
-    if (body.get("output_config") or {}).get("format"):
+    if oc.get("format"):
         raise APIError(400, "invalid_request_error", REJECT_FIELDS["output_config.format"])
     for f in IGNORED_FIELDS:
         if f in body and f != "metadata":
@@ -187,10 +219,11 @@ async def messages(request: Request, p: Principal = Depends(get_principal)):
     model = require(body, "model", str)
     require(body, "messages", list)
     mt = require(body, "max_tokens", int)
-    if mt < 1:
+    if isinstance(mt, bool) or mt < 1:
         raise APIError(400, "invalid_request_error", "max_tokens must be at least 1", param="max_tokens")
     g = gw(request)
-    route_tools = None if (body.get("tool_choice") or {}).get("type") == "none" else body.get("tools")
+    tc_raw = body.get("tool_choice")
+    route_tools = None if (isinstance(tc_raw, dict) and tc_raw.get("type") == "none") else body.get("tools")
     route_info = Gateway.context_route_info(body.get("messages"), body.get("system"), tools=route_tools)
     est_tokens = int(route_info["est_tokens"])
     t = await g.resolve(model, p, "chat", "POST /v1/messages",
@@ -409,7 +442,8 @@ async def count_tokens(request: Request, p: Principal = Depends(get_principal)):
     g = gw(request)
     t = await g.resolve(model, p, "chat", "POST /v1/messages")
     req, _ = to_openai(body, t, warnings)
-    resp = await g.post_json(t.instance, "/tokenize", {"messages": req["messages"], "tools": req.get("tools")})
+    async with g.slot(t.instance):
+        resp = await g.post_json(t.instance, "/tokenize", {"messages": req["messages"], "tools": req.get("tools")})
     if resp.status_code >= 400:
         raise g.runner_error(resp)
     return JSONResponse({"input_tokens": int(resp.json().get("count", 0))}, headers=warn_headers(warnings))

@@ -20,6 +20,7 @@ from .router import Gateway
 
 def mount(app: FastAPI, core) -> None:
     core.gateway = Gateway(core)
+    core.controller.on_instance_stopped = core.gateway.cleanup_instance
     for method, path, fn in openai_api.ROUTES + openai_api.MODEL_ROUTES:
         app.add_api_route("/openai" + path, fn, methods=[method], tags=["openai"])
     for method, path, fn in openai_api.ROUTES:

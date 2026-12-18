@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run Moatgate locally in fake mode (no cards) with the sibling plugin repos as local dev plugins and the
-signed index of the sibling moatgate-index repo. Data goes to .data/ in this checkout.
+# signed index of the sibling moatgate-index repo. Data goes to .data/ in this checkout.
 #   scripts/dev-fake.sh            -> http://127.0.0.1:8090  (admin password: dev-admin-pw)
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"

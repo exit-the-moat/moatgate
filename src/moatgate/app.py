@@ -10,7 +10,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from . import __version__
-from .auth import AuthStore
+from .auth import AuthStore, require_admin
 from .config import Settings, load_settings
 from .db import DB
 from .errors import family_for, install_handlers, request_id
@@ -59,8 +59,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"status": "ok", "version": core.updater.version, "fake": settings.fake, "plugin_api": core.plugin_api,
                 "switching": core.controller.busy if core.controller else False, "links": settings.links}
 
+    def _prom_escape(val: object) -> str:
+        return str(val).replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
     @app.get("/metrics", include_in_schema=False)
-    async def prometheus_metrics():
+    async def prometheus_metrics(request: Request):
+        if not settings.metrics_public:
+            await require_admin(request)
         core = app.state.core
         inv = core.inventory()
         lines = [
@@ -72,13 +77,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             f"moatgate_instances_total {len(core.controller.actual)}",
         ]
         for i in core.controller.actual.values():
-            lbl = i.key.replace('"', '\\"')
-            lines.append(f'moatgate_instance_ready{{instance="{lbl}",modality="{i.plugin.manifest.modality}"}} '
+            lbl = _prom_escape(i.key)
+            mod = _prom_escape(i.plugin.manifest.modality)
+            lines.append(f'moatgate_instance_ready{{instance="{lbl}",modality="{mod}"}} '
                          f'{1 if i.state == "ready" else 0}')
             lines.append(f'moatgate_instance_inflight{{instance="{lbl}"}} {i.inflight}')
             lines.append(f'moatgate_instance_waiting{{instance="{lbl}"}} {i.waiting}')
         for row in core.db.all("SELECT kind, status, COUNT(*) AS n FROM jobs GROUP BY kind, status"):
-            lines.append(f'moatgate_jobs_total{{kind="{row["kind"]}",status="{row["status"]}"}} {row["n"]}')
+            rk = _prom_escape(row["kind"])
+            rs = _prom_escape(row["status"])
+            lines.append(f'moatgate_jobs_total{{kind="{rk}",status="{rs}"}} {row["n"]}')
         return PlainTextResponse("\n".join(lines) + "\n", media_type="text/plain; version=0.0.4")
 
     from .api import session

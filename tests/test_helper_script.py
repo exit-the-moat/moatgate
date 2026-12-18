@@ -30,15 +30,25 @@ bash = _find_bash()
 
 
 @pytest.mark.skipif(not bash, reason="bash not available")
-@pytest.mark.parametrize("with_backup, expect", [(True, "updated"), (False, "refused")])
-def test_helper_fake_engine(tmp_path, with_backup, expect):
+@pytest.mark.parametrize(
+    "backup_mode, expect",
+    [("inside", "updated"), ("missing", "refused"), ("outside", "refused")],
+)
+def test_helper_fake_engine(tmp_path, backup_mode, expect):
     data = tmp_path / "data"
     (data / "control").mkdir(parents=True)
     (data / "db").mkdir()
-    backup = tmp_path / "backup"
-    if with_backup:
+    (data / "backups").mkdir()
+    if backup_mode == "inside":
+        backup = data / "backups" / "20261218-000000"
         backup.mkdir()
         sqlite3.connect(backup / "moatgate.sqlite").close()
+    elif backup_mode == "outside":
+        backup = tmp_path / "outside-backup"
+        backup.mkdir()
+        sqlite3.connect(backup / "moatgate.sqlite").close()
+    else:
+        backup = data / "backups" / "missing-backup"
     req = {"id": "r1", "action": "update", "version": "0.2.0", "digest": "sha256:" + "a" * 64,
            "backup": backup.as_posix()}
     (data / "control" / "update-request").write_text(json.dumps(req))

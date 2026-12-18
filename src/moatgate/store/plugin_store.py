@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import shutil
 import time
 from pathlib import Path
@@ -21,12 +22,13 @@ from pathlib import Path
 from ..config import Settings
 from ..control.supervisor import Instance, Supervisor
 from ..db import DB
+from ..env_util import clean_subprocess_env
 from ..errors import APIError
 from ..plugins.manifest import ManifestError, load_manifest
 from ..plugins.registry import Registry
 from .fetch import FetchError, diff_trees, fetch_fake, fetch_git, manifest_sha256
 from .fit import _ver, fit_release, latest, matrix
-from .index import IndexClient, IndexSource, load_keys
+from .index import IndexClient, IndexSource, load_keys, validate_index_name, validate_index_url
 
 log = logging.getLogger("moatgate.store")
 TRUST_NOTE = ("Plugins contain code that runs on this machine with access to the cards. A review checks the manifest, "
@@ -45,7 +47,8 @@ class PluginStore:
         for i, x in enumerate(json.loads(db.get_meta("extra_indexes") or "[]")):
             from ..minisign import load_public_key
             try:
-                sources.append(IndexSource(x.get("name") or f"extra{i}", x["url"], [load_public_key(x["pubkey"])],
+                ename = validate_index_name(x.get("name") or f"extra{i}", allow_official=False)
+                sources.append(IndexSource(ename, x["url"], [load_public_key(x["pubkey"])],
                                            False))
             except Exception as e:  # noqa: BLE001
                 log.warning("extra index %s unusable: %s", x.get("url"), e)
@@ -177,6 +180,8 @@ class PluginStore:
         m = load_manifest(dest / "moatgate.yaml")
         if self.core.controller.busy:
             raise APIError(409, "invalid_request_error", "a plan switch is running; install after it")
+        if self.in_plan(pid):
+            raise APIError(409, "invalid_request_error", f"{pid} is in the active plan; apply a plan without it first")
         final = self.s.plugins_dir / pid / ver
         if final.exists():
             shutil.rmtree(final)
@@ -193,11 +198,22 @@ class PluginStore:
                         "installed,approved_by) VALUES(?,?,?,?,?,?,?,?)",
                         (pid, ver, e.get("repo", ""), e.get("trust", "community"), rel.get("commit"),
                          tree_hash_dir(final), time.time(), principal))
-        # Record licence notice state (preserve existing operator acceptance/only_me on upgrades of the same policy).
-        existing_notice = self.db.one("SELECT only_me,operator_terms_accepted FROM licence_notices WHERE plugin_id=?",
-                                      (pid,))
+        # Record licence notice state (reset operator acceptance if licence_name changes or hosted_service becomes notice).
+        existing_notice = self.db.one(
+            "SELECT only_me,operator_terms_accepted,hosted_service,licence_name "
+            "FROM licence_notices WHERE plugin_id=?",
+            (pid,),
+        )
         only_me = existing_notice["only_me"] if existing_notice else 1
-        terms_ok = existing_notice["operator_terms_accepted"] if existing_notice else 0
+        if existing_notice:
+            licence_changed = existing_notice["licence_name"] != m.licence.spdx
+            became_notice = (
+                m.licence.hosted_service == "notice"
+                and existing_notice["hosted_service"] != "notice"
+            )
+            terms_ok = 0 if (licence_changed or became_notice) else existing_notice["operator_terms_accepted"]
+        else:
+            terms_ok = 0
         self.db.execute(
             "INSERT OR REPLACE INTO licence_notices(plugin_id,version,licence_name,hosted_service,osi,"
             "attribution,ai_disclosure,only_me,operator_terms_accepted,notice_path,reviewed_by,reviewed_at) "
@@ -229,16 +245,12 @@ class PluginStore:
         from ..plugins.registry import Plugin
         topo = next((t for t in m.topologies if t.cards == 0), m.topologies[0])
         inst = Instance(plugin=Plugin(m, path, "installed", "selftest"), topology=topo, cards=[])
-        fake_was = self.s.fake
-        self.s.fake = True
         try:
-            self.sup.start(inst)
-            res = await self.sup.wait_ready(inst, 60)
+            self.sup.start(inst, fake=True)
+            res = await self.sup.wait_ready(inst, 60, fake=True)
             clean = await self.sup.stop(inst, 15)
         except Exception as ex:  # noqa: BLE001
             res, clean = f"error: {ex}", False
-        finally:
-            self.s.fake = fake_was
         ok = res == "ready" and clean
         out = {"ok": ok, "detail": f"fake runner: {res}, close {'clean' if clean else 'unclean'}",
                "log_tail": list(inst.tail)[-20:]}
@@ -275,6 +287,7 @@ class PluginStore:
             proc = await asyncio.create_subprocess_exec(
                 sys.executable, "-m", "pytest", "-q", str(suite),
                 cwd=str(p.path),
+                env=clean_subprocess_env({"PYTHONUNBUFFERED": "1"}),
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.STDOUT,
             )
@@ -346,7 +359,12 @@ class PluginStore:
 
     def add_extra_index(self, name: str, url: str, pubkey: str) -> None:
         from ..minisign import load_public_key
+        name = validate_index_name(name, allow_official=False)
+        allow_insecure = os.environ.get("MOATGATE_ALLOW_INSECURE_INDEX", "").strip().lower() in ("1", "true", "yes")
+        url = validate_index_url(url, allow_insecure=allow_insecure)
         load_public_key(pubkey)  # validate
         cur = json.loads(self.db.get_meta("extra_indexes") or "[]")
-        cur = [x for x in cur if x["url"] != url] + [{"name": name, "url": url, "pubkey": pubkey}]
+        cur = [x for x in cur if x["url"] != url and x.get("name") != name] + [
+            {"name": name, "url": url, "pubkey": pubkey}
+        ]
         self.db.set_meta("extra_indexes", json.dumps(cur))

@@ -52,8 +52,18 @@ class Gateway:
         self._prefix_owner = self._conv_owner
         self._inflight_tokens: dict[str, int] = {}
         self._assigned_convs: dict[str, int] = {}
+        self._load_locks: dict[str, asyncio.Lock] = {}
         self.prefix_hits: int = 0
         self.prefix_misses: int = 0
+
+    def cleanup_instance(self, inst_key: str) -> None:
+        """Drop sticky routing and inflight counters for a stopped instance."""
+        self._inflight_tokens.pop(inst_key, None)
+        self._assigned_convs.pop(inst_key, None)
+        for owners in self._conv_owner.values():
+            stale = [ck for ck, ik in owners.items() if ik == inst_key]
+            for ck in stale:
+                owners.pop(ck, None)
 
     def prefix_stats(self) -> dict:
         total = self.prefix_hits + self.prefix_misses
@@ -245,16 +255,34 @@ class Gateway:
 
     async def _load_on_demand(self, name: str, p: Plugin, a: Assignment) -> Target:
         ctl = self.core.controller
-        plan = Plan(name=f"on demand: {name}", assignments=[*self._current(), a])
-        log.info("load on demand: %s (%s)", name, a)
-        sw = await ctl.apply(plan, "load-on-demand")
-        while sw.state == "running":
-            await asyncio.sleep(0.1)
-        inst = self.pick(name)
-        if sw.state != "done" or not inst:
-            raise APIError(503, "overloaded_error", f"load on demand of '{name}' failed: {sw.error}",
-                           anthropic_status=529)
-        return Target(name, p, inst)
+        lock = self._load_locks.setdefault(p.id, asyncio.Lock())
+        async with lock:
+            inst = self.pick(name)
+            if inst:
+                return Target(name, p, inst)
+            if ctl.busy and ctl.current_switch is not None:
+                sw_existing = ctl.current_switch
+                if any(x.plugin == p.id for x in sw_existing.plan.assignments):
+                    while sw_existing.state == "running":
+                        await asyncio.sleep(0.1)
+                    inst = self.pick(name)
+                    if inst:
+                        return Target(name, p, inst)
+                raise overloaded(f"model '{name}' is waiting for an active plan switch", 30, queue_full=False)
+            fresh_a = self._on_demand_assignment(p, name) or a
+            plan = Plan(name=f"on demand: {name}", assignments=[*self._current(), fresh_a])
+            log.info("load on demand: %s (%s)", name, fresh_a)
+            try:
+                sw = await ctl.apply(plan, "load-on-demand")
+            except RuntimeError as e:
+                raise overloaded(f"model '{name}' load on demand busy: {e}", 15, queue_full=False) from e
+            while sw.state == "running":
+                await asyncio.sleep(0.1)
+            inst = self.pick(name)
+            if sw.state != "done" or not inst:
+                raise APIError(503, "overloaded_error", f"load on demand of '{name}' failed: {sw.error}",
+                               anthropic_status=529)
+            return Target(name, p, inst)
 
     def pick(self, name: str, prefix_key: str | None = None, *,
              route_info: dict[str, Any] | None = None) -> Instance | None:

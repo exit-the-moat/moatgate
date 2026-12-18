@@ -47,8 +47,14 @@ need=$(( ${#devs[@]} * 4 ))
 mountpoint -q /dev/hugepages-1G 2>/dev/null || say "WARNING: /dev/hugepages-1G is not mounted"
 command -v "$ENGINE" >/dev/null || say "WARNING: $ENGINE not found"
 command -v minisign >/dev/null || say "WARNING: minisign not found: the helper can't verify updates without it"
-GID=0; [ ${#devs[@]} -gt 0 ] && GID=$(stat -c %g "${devs[0]}")
-[ "$GID" != 0 ] || [ ${#devs[@]} -eq 0 ] || [ -w "${devs[0]}" ] && [ "$(stat -c %a "${devs[0]}")" = 666 ] || say "NOTE: device nodes are root-only (gid 0); add a udev rule (MODE=0666 or a group) or run runners as root"
+GID=0
+if [ ${#devs[@]} -gt 0 ]; then
+  GID=$(stat -c %g "${devs[0]}")
+  MODE=$(stat -c %a "${devs[0]}")
+  if [ "$GID" = 0 ] && [ "$MODE" != 666 ]; then
+    say "NOTE: device nodes are root-only (gid 0, mode $MODE); add a udev rule (MODE=0666 or a group) or run runners as root"
+  fi
+fi
 [ "$DRY" = 1 ] || mkdir -p "$DATA"
 
 # ---- the unit

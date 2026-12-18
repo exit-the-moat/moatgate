@@ -65,6 +65,11 @@ const NAV = [
   ["settings", "Settings"],
 ];
 
+const USER_NAV = [
+  ["playground", "Playground"],
+  ["outputs", "Outputs"],
+];
+
 function Login({ onDone }: { onDone: () => void }) {
   const [username, setUsername] = useState("admin");
   const [pw, setPw] = useState("");
@@ -131,24 +136,45 @@ function Login({ onDone }: { onDone: () => void }) {
 
 export default function App() {
   const [authed, setAuthed] = useState<boolean | null>(null);
-  const [me, setMe] = useState<{ name: string; role: string } | null>(null);
+  const [me, setMe] = useState<{ name: string; role: string; is_admin: boolean } | null>(null);
   const [page, args] = useHashRoute();
-  const state = usePoll<StateInfo>(authed ? "/api/state" : null, 2500);
+  const isAdmin = me?.is_admin ?? false;
+  const statePath = authed && me ? (isAdmin ? "/api/state" : "/api/state/me") : null;
+  const state = usePoll<StateInfo>(statePath, 2500);
 
   useEffect(() => {
-    api<{ name: string; role: string }>("/api/auth/me")
-      .then((u) => { setMe({ name: u.name, role: u.role || "admin" }); setAuthed(true); })
-      .catch((e: ApiError) => setAuthed(e.status === 401 ? false : null));
+    api<{ name: string; role: string; is_admin?: boolean }>("/api/auth/me")
+      .then((u) => {
+        const admin = u.is_admin ?? (u.role === "admin");
+        setMe({ name: u.name, role: u.role || "user", is_admin: admin });
+        setAuthed(true);
+      })
+      .catch((e: ApiError) => {
+        if (e.status === 401) {
+          setMe(null);
+          setAuthed(false);
+        } else {
+          setAuthed(null);
+        }
+      });
   }, [authed]);
   useEffect(() => {
     if (state.error && state.error.includes("missing API key")) setAuthed(false);
   }, [state.error]);
+  useEffect(() => {
+    if (authed && me && !me.is_admin && page !== "playground" && page !== "outputs") {
+      go("playground");
+    }
+  }, [authed, me, page]);
 
   if (authed === null) return <div className="login muted">Connecting…</div>;
   if (!authed) return <Login onDone={() => setAuthed(true)} />;
 
   const inv = state.data?.inventory;
-  const active = page === "switch" ? "plan" : page;
+  const navItems = isAdmin ? NAV : USER_NAV;
+  const effectivePage = isAdmin ? page : (page === "outputs" ? "outputs" : "playground");
+  const active = effectivePage === "switch" ? "plan" : effectivePage;
+  const doLogout = () => api("/api/auth/logout", { method: "POST" }).finally(() => { setMe(null); setAuthed(false); });
   return (
     <div className="app">
       <nav className="nav" aria-label="Main">
@@ -159,35 +185,37 @@ export default function App() {
             <span className="brand-sub">Moatgate{state.data?.fake ? " · fake mode" : ""}</span>
           </div>
         </div>
-        {NAV.map(([id, label]) => (
+        {navItems.map(([id, label]) => (
           <a key={id} href={"#/" + id} className={active === id ? "active" : ""} aria-current={active === id ? "page" : undefined}>
             {label}
           </a>
         ))}
         <div className="host-box">
-          <strong>Host {me ? `· ${me.name} (${me.role})` : ""}</strong>
-          {inv ? (
+          <strong>{isAdmin ? "Host" : "Signed in"} {me ? `· ${me.name} (${me.role})` : ""}</strong>
+          {isAdmin && inv ? (
             <>
               <span>{inv.host_cpu_threads} CPU threads · {inv.host_ram_gb} GB RAM</span>
               <span>{inv.cards.length} × {inv.cards[0]?.board ?? "card"} {inv.fake ? "(fake)" : "detected"}</span>
             </>
-          ) : (
+          ) : isAdmin ? (
             <span>…</span>
+          ) : (
+            <button className="btn btn-small" style={{ marginTop: 6 }} onClick={doLogout}>Sign out</button>
           )}
         </div>
       </nav>
       <main className="main">
         {state.error && !state.data && <div className="note error">Can't reach Moatgate: {state.error}</div>}
-        {state.data && page === "plan" && <CardPlan state={state.data} reload={state.reload} />}
-        {page === "switch" && <Switching id={args[0]} />}
-        {state.data && page === "models" && <Models state={state.data} />}
-        {state.data && page === "playground" && <Playground state={state.data} />}
-        {state.data && page === "outputs" && <Outputs />}
-        {state.data && page === "api" && <ApiKeys state={state.data} />}
-        {state.data && page === "plugins" && <Plugins state={state.data} reloadState={state.reload} />}
-        {state.data && page === "system" && <System state={state.data} />}
-        {state.data && page === "logs" && <Logs state={state.data} />}
-        {state.data && page === "settings" && <Settings state={state.data} onLogout={() => setAuthed(false)} />}
+        {isAdmin && state.data && effectivePage === "plan" && <CardPlan state={state.data} reload={state.reload} />}
+        {isAdmin && effectivePage === "switch" && <Switching id={args[0]} />}
+        {isAdmin && state.data && effectivePage === "models" && <Models state={state.data} />}
+        {state.data && effectivePage === "playground" && <Playground state={state.data} />}
+        {effectivePage === "outputs" && <Outputs />}
+        {isAdmin && state.data && effectivePage === "api" && <ApiKeys state={state.data} />}
+        {isAdmin && state.data && effectivePage === "plugins" && <Plugins state={state.data} reloadState={state.reload} />}
+        {isAdmin && state.data && effectivePage === "system" && <System state={state.data} />}
+        {isAdmin && state.data && effectivePage === "logs" && <Logs state={state.data} />}
+        {isAdmin && state.data && effectivePage === "settings" && <Settings state={state.data} onLogout={doLogout} />}
       </main>
     </div>
   );

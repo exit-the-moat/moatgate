@@ -30,6 +30,7 @@ import httpx
 
 from ..config import Settings
 from ..db import DB
+from ..env_util import clean_subprocess_env
 from ..plugins.manifest import Topology
 from ..plugins.registry import Plugin
 
@@ -93,6 +94,12 @@ class Instance:
     waiting: int = 0
     _sem: asyncio.Semaphore | None = None
     _listeners: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = field(default_factory=list)
+    fake_mode: bool = False
+    _log_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _log_fp: Any = field(default=None, repr=False)
+    _compiled_close: re.Pattern | None = field(default=None, repr=False)
+    _compiled_open_failure: list[re.Pattern] = field(default_factory=list, repr=False)
+    _compiled_phases: list[tuple[re.Pattern, str]] = field(default_factory=list, repr=False)
 
     @property
     def key(self) -> str:
@@ -155,9 +162,10 @@ class Supervisor:
         await self._http.aclose()
 
     # ------------------------------------------------------------------ start
-    def _entry(self, inst: Instance) -> list[str]:
+    def _entry(self, inst: Instance, *, fake: bool | None = None) -> list[str]:
         m = inst.plugin.manifest
-        if self.settings.fake:
+        is_fake = self.settings.fake if fake is None else fake
+        if is_fake:
             if not m.fake:
                 raise RuntimeError(f"plugin '{m.id}' has no fake mode (fake: false in its manifest)")
             if m.runtime.fake_entry:
@@ -173,10 +181,11 @@ class Supervisor:
             entry[0] = sys.executable
         return entry
 
-    def _env(self, inst: Instance) -> dict[str, str]:
+    def _env(self, inst: Instance, *, fake: bool | None = None) -> dict[str, str]:
         s = self.settings
         m = inst.plugin.manifest
-        env = {k: v for k, v in os.environ.items() if "TOKEN" not in k.upper() and "SECRET" not in k.upper()}
+        is_fake = s.fake if fake is None else fake
+        env = clean_subprocess_env()
         cache = s.cache_dir / m.id / cache_key(inst.plugin, inst.topology)
         src = str(Path(__file__).resolve().parents[2])  # src/ (moatgate_runner)
         env.update({
@@ -191,7 +200,7 @@ class Supervisor:
             "MOATGATE_CACHE_DIR": str(cache),
             "MOATGATE_MODELS_DIR": str(s.models_dir),
             "MOATGATE_OUTPUTS_DIR": str(s.outputs_dir),
-            "MOATGATE_FAKE": "1" if s.fake else "0",
+            "MOATGATE_FAKE": "1" if is_fake else "0",
             "MOATGATE_FAKE_SPEED": str(s.fake_speed),
             "PYTHONUNBUFFERED": "1",
             "PYTHONPATH": os.pathsep.join([str(inst.plugin.path), src, env.get("PYTHONPATH", "")]).rstrip(os.pathsep),
@@ -205,17 +214,40 @@ class Supervisor:
         env.update(inst.extra_env)
         return env
 
-    def start(self, inst: Instance) -> None:
+    @staticmethod
+    def _compile_patterns(inst: Instance) -> None:
+        rt = inst.plugin.manifest.runtime
+        try:
+            inst._compiled_close = re.compile(rt.close_marker)
+        except re.error:
+            inst._compiled_close = None
+        inst._compiled_open_failure = []
+        for sig in (*rt.open_failure, *BUILTIN_OPEN_FAILURE_PATTERNS):
+            try:
+                inst._compiled_open_failure.append(re.compile(sig))
+            except re.error:
+                continue
+        inst._compiled_phases = []
+        for ph in rt.phases:
+            try:
+                inst._compiled_phases.append((re.compile(ph.match), ph.phase))
+            except re.error:
+                continue
+
+    def start(self, inst: Instance, *, fake: bool | None = None) -> None:
+        is_fake = self.settings.fake if fake is None else fake
+        inst.fake_mode = is_fake
         inst.port = free_port()
         inst.attempts += 1
         inst.state = inst.phase = "starting"
         inst.progress, inst.detail = 0.0, ""
         inst.clean_close = inst.open_failure = False
         inst.started_at, inst.ready_at = time.time(), None
+        self._compile_patterns(inst)
         logdir = self.settings.logs_dir / inst.key.replace(":", "_").replace("+", "-")
         logdir.mkdir(parents=True, exist_ok=True)
         inst.log_path = logdir / time.strftime("%Y%m%d-%H%M%S.log")
-        entry = self._entry(inst)
+        entry = self._entry(inst, fake=is_fake)
         kw: dict[str, Any] = {}
         if os.name == "posix":
             kw["start_new_session"] = True
@@ -224,11 +256,30 @@ class Supervisor:
                 kw["preexec_fn"] = lambda: os.sched_setaffinity(0, cpus)  # noqa: E731
         else:
             kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        with inst._log_lock:
+            if inst._log_fp is not None:
+                try:
+                    inst._log_fp.close()
+                except OSError:
+                    pass
+            inst._log_fp = open(inst.log_path, "a", encoding="utf-8", buffering=1)
         self._line(inst, f"[moatgate] start attempt {inst.attempts}: {' '.join(entry)} "
                          f"(cards {inst.cards or 'CPU'})")
-        inst.proc = subprocess.Popen(entry, cwd=str(inst.plugin.path), env=self._env(inst), stdout=subprocess.PIPE,
-                                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
-                                     encoding="utf-8", errors="replace", bufsize=1, **kw)
+        try:
+            inst.proc = subprocess.Popen(
+                entry, cwd=str(inst.plugin.path), env=self._env(inst, fake=is_fake), stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True,
+                encoding="utf-8", errors="replace", bufsize=1, **kw,
+            )
+        except Exception:
+            with inst._log_lock:
+                if inst._log_fp is not None:
+                    try:
+                        inst._log_fp.close()
+                    except OSError:
+                        pass
+                    inst._log_fp = None
+            raise
         t = threading.Thread(target=self._reader, args=(inst, inst.proc), daemon=True,
                              name=f"log-{inst.key}")
         inst._reader_thread = t  # type: ignore[attr-defined]
@@ -236,31 +287,50 @@ class Supervisor:
 
     def _reader(self, inst: Instance, proc: subprocess.Popen) -> None:
         assert proc.stdout is not None
-        for line in proc.stdout:
-            self._line(inst, line.rstrip("\n"))
-        code = proc.wait()
-        self._line(inst, f"[moatgate] process exited with code {code}")
+        try:
+            for line in proc.stdout:
+                self._line(inst, line.rstrip("\n"))
+            code = proc.wait()
+            self._line(inst, f"[moatgate] process exited with code {code}")
+        finally:
+            with inst._log_lock:
+                if inst._log_fp is not None:
+                    try:
+                        inst._log_fp.close()
+                    except OSError:
+                        pass
+                    inst._log_fp = None
 
     def _line(self, inst: Instance, line: str) -> None:
         inst.tail.append(line)
         if inst.log_path:
-            with open(inst.log_path, "a", encoding="utf-8") as f:
-                f.write(line + "\n")
-        rt = inst.plugin.manifest.runtime
-        if re.search(rt.close_marker, line) or (self.settings.fake and FAKE_CLOSE_MARKER in line):
+            with inst._log_lock:
+                try:
+                    if inst._log_fp is not None:
+                        inst._log_fp.write(line + "\n")
+                    else:
+                        with open(inst.log_path, "a", encoding="utf-8") as f:
+                            f.write(line + "\n")
+                except OSError:
+                    pass
+        if (inst._compiled_close and inst._compiled_close.search(line)) or (
+            (inst.fake_mode or self.settings.fake) and FAKE_CLOSE_MARKER in line
+        ):
             inst.clean_close = True
-        if any(re.search(sig, line) for sig in (*rt.open_failure, *BUILTIN_OPEN_FAILURE_PATTERNS)):
+        if any(pat.search(line) for pat in inst._compiled_open_failure):
             inst.open_failure = True
-        for ph in rt.phases:
-            if re.search(ph.match, line):
-                inst.phase = ph.phase
+        for pat, ph_name in inst._compiled_phases:
+            if pat.search(line):
+                inst.phase = ph_name
         inst._emit(line)
 
     # ------------------------------------------------------------------ readiness = health check
-    async def wait_ready(self, inst: Instance, timeout_s: float, on_progress: Callable[[], None] | None = None) -> str:
+    async def wait_ready(self, inst: Instance, timeout_s: float, on_progress: Callable[[], None] | None = None,
+                         *, fake: bool | None = None) -> str:
         """Poll /health and /ready. Returns "ready", "open_failure" or "failed"."""
         deadline = time.monotonic() + timeout_s
-        interval = 0.1 if self.settings.fake else 1.0
+        is_fake = inst.fake_mode if fake is None else fake
+        interval = 0.1 if is_fake else 1.0
         while time.monotonic() < deadline:
             if not inst.alive():
                 await asyncio.sleep(0.2)  # let the reader thread drain the last lines
@@ -358,7 +428,9 @@ class Supervisor:
             return True, f"fake reset of cards {cards}"
         cmd = ["tt-smi", "-r", *map(str, cards)]
         try:
-            p = await asyncio.to_thread(subprocess.run, cmd, capture_output=True, text=True, timeout=300)
+            p = await asyncio.to_thread(
+                subprocess.run, cmd, capture_output=True, text=True, timeout=300, env=clean_subprocess_env()
+            )
         except (OSError, subprocess.TimeoutExpired) as e:
             return False, f"{' '.join(cmd)}: {e}"
         return p.returncode == 0, (p.stdout + p.stderr)[-2000:]

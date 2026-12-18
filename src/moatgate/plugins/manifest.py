@@ -61,6 +61,20 @@ class Runtime(_M):
     ])
     phases: list[Phase] = Field(default_factory=list)
 
+    @field_validator("close_marker", "ready_marker")
+    @classmethod
+    def _validate_marker_regex(cls, v: str | None) -> str | None:
+        if v is not None:
+            re.compile(v)
+        return v
+
+    @field_validator("open_failure")
+    @classmethod
+    def _validate_open_failure_regexes(cls, v: list[str]) -> list[str]:
+        for pat in v:
+            re.compile(pat)
+        return v
+
 
 class LoadMin(_M):
     cold: float | None = None

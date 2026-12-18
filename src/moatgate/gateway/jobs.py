@@ -22,6 +22,12 @@ OUTPUT_SUBDIR = {"video": "video", "music": "audio"}
 DEFAULT_EXT = {"video": "mp4", "music": "wav"}
 
 
+BLOB_REQUEST_KEYS = frozenset({
+    "image", "images", "input_image", "input_images", "input_video",
+    "mask", "ref", "refs", "audio", "input_audio",
+})
+
+
 class JobManager:
     """Tracks async video and music generation jobs in SQLite and runs them on loaded runners."""
 
@@ -42,9 +48,10 @@ class JobManager:
             "status": row["status"],
             "progress": row["progress"],
             "detail": row["detail"],
-            "request": {k: v for k, v in req.items() if k not in ("image", "input_image", "input_video")},
+            "request": {k: v for k, v in req.items() if k not in BLOB_REQUEST_KEYS},
             "result": res,
             "error": row["error"],
+            "principal": row["principal"],
             "created": row["created"],
             "updated": row["updated"],
             "finished": row["finished"],
@@ -135,6 +142,9 @@ class JobManager:
                 "job_id": job_id,
                 "created": time.time(),
             }
+            cur_row = self.core.db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
+            if not cur_row or cur_row["status"] == "cancelled":
+                return
             from .provenance import apply_provenance, record_output
             apply_provenance(out_path, base64.b64decode(raw_b64), mime, meta)
             result: dict[str, Any] = {
@@ -156,6 +166,13 @@ class JobManager:
                       "fake"):
                 if k in data and data[k] is not None:
                     result[k] = data[k]
+            cur_row = self.core.db.one("SELECT status FROM jobs WHERE id=?", (job_id,))
+            if not cur_row or cur_row["status"] == "cancelled":
+                out_path.unlink(missing_ok=True)
+                out_path.with_name(out_path.name + ".meta.json").unlink(missing_ok=True)
+                if poster_path:
+                    poster_path.unlink(missing_ok=True)
+                return
             record_output(
                 self.core.db,
                 out_id=job_id,
@@ -172,7 +189,7 @@ class JobManager:
             done = time.time()
             self.core.db.execute(
                 "UPDATE jobs SET status='completed', progress=1.0, detail='completed', result_json=?, updated=?, "
-                "finished=? WHERE id=?",
+                "finished=? WHERE id=? AND status != 'cancelled'",
                 (json.dumps(result), done, done, job_id),
             )
             self.core.db.event(f"job.{kind}.completed", {"id": job_id, "model": target.name})
@@ -203,9 +220,19 @@ class JobManager:
             row = self.core.db.one("SELECT * FROM jobs WHERE id=?", (job_id,))
         return self._row_to_dict(row) if row else None
 
-    def list(self, kind: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
-        if kind:
+    def list(self, kind: str | None = None, limit: int = 50, principal: str | None = None) -> list[dict[str, Any]]:
+        if kind and principal is not None:
+            rows = self.core.db.all(
+                "SELECT * FROM jobs WHERE kind=? AND principal=? ORDER BY created DESC LIMIT ?",
+                (kind, principal, limit),
+            )
+        elif kind:
             rows = self.core.db.all("SELECT * FROM jobs WHERE kind=? ORDER BY created DESC LIMIT ?", (kind, limit))
+        elif principal is not None:
+            rows = self.core.db.all(
+                "SELECT * FROM jobs WHERE principal=? ORDER BY created DESC LIMIT ?",
+                (principal, limit),
+            )
         else:
             rows = self.core.db.all("SELECT * FROM jobs ORDER BY created DESC LIMIT ?", (limit,))
         return [self._row_to_dict(r) for r in rows]
@@ -236,10 +263,15 @@ class JobManager:
         res = cur.get("result") or {}
         if res.get("filename"):
             sub = OUTPUT_SUBDIR[cur["kind"]]
-            Path(self.core.settings.outputs_dir / sub / res["filename"]).unlink(missing_ok=True)
+            fp = Path(self.core.settings.outputs_dir / sub / res["filename"])
+            fp.unlink(missing_ok=True)
+            fp.with_name(fp.name + ".meta.json").unlink(missing_ok=True)
         if res.get("poster_url"):
             poster_name = str(res["poster_url"]).rsplit("/", 1)[-1]
-            Path(self.core.settings.outputs_dir / "images" / poster_name).unlink(missing_ok=True)
+            pp = Path(self.core.settings.outputs_dir / "images" / poster_name)
+            pp.unlink(missing_ok=True)
+            pp.with_name(pp.name + ".meta.json").unlink(missing_ok=True)
+        self.core.db.execute("DELETE FROM outputs WHERE id=?", (job_id,))
         self.core.db.execute("DELETE FROM jobs WHERE id=?", (job_id,))
         return {"id": job_id, "deleted": True}
 
