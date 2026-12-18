@@ -499,7 +499,7 @@ class AuthStore:
         owner = r["owner"] or "admin"
         if owner != "admin":
             u = self.db.one("SELECT disabled FROM users WHERE username=?", (owner,))
-            if not u or u["disabled"]:
+            if u and u["disabled"]:
                 return None
         self.db.execute("UPDATE api_keys SET last_used=? WHERE id=?", (time.time(), kid))
         scopes = json.loads(r["scopes"])

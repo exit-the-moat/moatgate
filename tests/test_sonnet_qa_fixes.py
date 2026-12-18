@@ -747,3 +747,302 @@ def test_s16_inventory_async_does_not_block_event_loop(tmp_path, monkeypatch):
     inv, ticks = asyncio.run(_measure())
     assert len(inv.cards) == 2
     assert ticks == 10
+
+
+# ---- S2-01: Helper periodic heartbeat (loop mode), mode='oneshot', and systemd heartbeat timer ----
+def test_s2_01_helper_heartbeat_modes_and_systemd_timer(tmp_path, monkeypatch):
+    helper_p = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
+    install_p = ROOT / "deploy" / "install.sh"
+    hb_svc = ROOT / "deploy" / "helper" / "moatgate-helper-heartbeat.service"
+    hb_tmr = ROOT / "deploy" / "helper" / "moatgate-helper-heartbeat.timer"
+    assert hb_svc.is_file() and hb_tmr.is_file()
+    for p in (hb_svc, hb_tmr):
+        assert b"\r" not in p.read_bytes(), f"{p.name} must have pure LF"
+    assert "--heartbeat-only" in hb_svc.read_text(encoding="utf-8")
+    assert "OnUnitActiveSec=" in hb_tmr.read_text(encoding="utf-8")
+    install_txt = install_p.read_text(encoding="utf-8")
+    assert "moatgate-helper-heartbeat.service" in install_txt
+    assert "moatgate-helper-heartbeat.timer" in install_txt
+
+    # Updater.helper() must allow mode='oneshot' even if heartbeat > 60s old, while still rejecting stale loop/fake/legacy
+    monkeypatch.setenv("MOATGATE_FAKE_HELPER", "0")
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    upd = app.state.core.updater
+    hf = s.control_dir / "helper.json"
+
+    hf.write_text(json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time() - 3600.0}))
+    got_oneshot = upd.helper()
+    assert got_oneshot is not None and got_oneshot["mode"] == "oneshot"
+
+    for stale_mode in ("loop", "fake", None):
+        payload = {"engine": "podman", "version": "1", "heartbeat": time.time() - 120.0}
+        if stale_mode is not None:
+            payload["mode"] = stale_mode
+        hf.write_text(json.dumps(payload))
+        assert upd.helper() is None
+
+    bash = _find_bash()
+    if bash:
+        # --once --heartbeat-only emits mode='oneshot'
+        data1 = tmp_path / "h1"
+        (data1 / "control").mkdir(parents=True)
+        r1 = subprocess.run(
+            [bash, helper_p.as_posix(), "--engine", "fake", "--data", data1.as_posix(), "--once", "--heartbeat-only"],
+            capture_output=True, text=True, timeout=30,
+        )
+        assert r1.returncode == 0, r1.stderr
+        h1 = json.loads((data1 / "control" / "helper.json").read_text(encoding="utf-8"))
+        assert h1["mode"] == "oneshot" and isinstance(h1["heartbeat"], (int, float))
+
+        # Loop mode emits mode='loop' and refreshes heartbeat periodically even while idle
+        data2 = tmp_path / "h2"
+        (data2 / "control").mkdir(parents=True)
+        env = dict(os.environ, MOATGATE_HELPER_HEARTBEAT_S="1", MOATGATE_HELPER_POLL_S="1")
+        proc = subprocess.Popen(
+            [bash, helper_p.as_posix(), "--engine", "fake", "--data", data2.as_posix()],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+        )
+        try:
+            hf2 = data2 / "control" / "helper.json"
+            first_hb = None
+            for _ in range(80):
+                if hf2.is_file():
+                    try:
+                        d = json.loads(hf2.read_text(encoding="utf-8"))
+                        if d.get("mode") == "loop":
+                            first_hb = float(d["heartbeat"])
+                            break
+                    except ValueError:
+                        pass
+                time.sleep(0.1)
+            assert first_hb is not None, "loop helper did not write initial helper.json"
+
+            advanced = False
+            for _ in range(80):
+                time.sleep(0.1)
+                try:
+                    d2 = json.loads(hf2.read_text(encoding="utf-8"))
+                    if float(d2["heartbeat"]) > first_hb:
+                        advanced = True
+                        break
+                except (OSError, ValueError):
+                    pass
+            assert advanced, "loop helper did not refresh heartbeat while idle"
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+# ---- S2-02: Updater never unlinks root-owned update-result in sticky 1775 control/; matches by id ----
+def test_s2_02_updater_no_unlink_on_sticky_control_and_id_matching(tmp_path, monkeypatch):
+    updater_src = (ROOT / "src" / "moatgate" / "store" / "updater.py").read_text(encoding="utf-8")
+    assert "self.res.unlink" not in updater_src
+
+    monkeypatch.setenv("MOATGATE_FAKE_HELPER", "0")
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+
+    # Pre-populate a stale root-owned update-result and forbid unlinking it (simulating sticky 1775 EPERM)
+    res_file = s.control_dir / "update-result"
+    res_file.write_text(json.dumps({"id": "old-req-1", "status": "updated", "version": "0.1.9"}), encoding="utf-8")
+    (s.control_dir / "helper.json").write_text(
+        json.dumps({"engine": "podman", "version": "1", "mode": "oneshot", "heartbeat": time.time()}),
+        encoding="utf-8",
+    )
+
+    orig_unlink = Path.unlink
+
+    def _guarded_unlink(self, *args, **kwargs):
+        if self.name == "update-result":
+            raise PermissionError("Operation not permitted (sticky 1775 root-owned update-result)")
+        return orig_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", _guarded_unlink)
+
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/store/refresh", headers=adm).status_code == 200
+        req_r = c.post("/api/updates/apply", json={"version": "0.2.0", "reapply_plan": False}, headers=adm)
+        assert req_r.status_code == 202, req_r.text
+        rid = req_r.json()["id"]
+
+        req_file = s.control_dir / "update-request"
+        for _ in range(100):
+            if req_file.is_file():
+                break
+            time.sleep(0.05)
+        assert req_file.is_file(), "updater failed before writing update-request (possible EPERM)"
+        # Updater must NOT have accepted the stale old-req-1 result
+        assert c.get("/api/updates", headers=adm).json()["state"]["phase"] == "waiting_for_helper"
+
+        # Now host helper replaces update-result with matching id
+        res_file.write_text(
+            json.dumps({"id": rid, "status": "updated", "version": "0.2.0", "detail": "ok"}),
+            encoding="utf-8",
+        )
+        for _ in range(100):
+            st = c.get("/api/updates", headers=adm).json()["state"]
+            if st["phase"] == "done":
+                break
+            time.sleep(0.05)
+        assert st["phase"] == "done" and st["result"]["id"] == rid
+
+
+# ---- S2-03: Label-owned API keys work; disabled user keys rejected; deleted user keys revoked ----
+def test_s2_03_label_owned_api_keys_allowed_disabled_user_keys_rejected(tmp_path):
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        # Non-user free-text label owners (admin & non-admin) must work
+        r_ci = c.post("/api/keys", json={"name": "ci-key", "owner": "ci-bot", "scopes": {"admin": True}}, headers=adm)
+        assert r_ci.status_code == 201, r_ci.text
+        ci_h = {"Authorization": f"Bearer {r_ci.json()['key']}"}
+        assert c.get("/v1/models", headers=ci_h).status_code == 200
+        assert c.get("/api/auth/me", headers=ci_h).status_code == 200
+
+        r_lap = c.post("/api/keys", json={"name": "laptop-key", "owner": "laptop", "scopes": {"admin": False}}, headers=adm)
+        assert r_lap.status_code == 201, r_lap.text
+        lap_h = {"Authorization": f"Bearer {r_lap.json()['key']}"}
+        assert c.get("/v1/models", headers=lap_h).status_code == 200
+
+        # Real user key: rejected when disabled, restored when re-enabled, revoked when user deleted
+        assert c.post("/api/users", json={"username": "dave", "password": "dave-password", "role": "user"},
+                      headers=adm).status_code == 201
+        dk = c.post("/api/keys", json={"name": "dave-key", "owner": "dave", "scopes": {"admin": False}},
+                    headers=adm).json()["key"]
+        dh = {"Authorization": f"Bearer {dk}"}
+        assert c.get("/v1/models", headers=dh).status_code == 200
+        assert c.patch("/api/users/dave", json={"disabled": True}, headers=adm).status_code == 200
+        assert c.get("/v1/models", headers=dh).status_code == 401
+        assert c.patch("/api/users/dave", json={"disabled": False}, headers=adm).status_code == 200
+        assert c.get("/v1/models", headers=dh).status_code == 200
+        assert c.delete("/api/users/dave", headers=adm).status_code == 200
+        assert c.get("/v1/models", headers=dh).status_code == 401
+
+
+# ---- S2-04: MOATGATE_TRUSTED_PROXIES shipped in deploy files + one-time untrusted XFF warning ----
+def test_s2_04_trusted_proxies_deploy_defaults_and_untrusted_xff_warning(tmp_path, caplog):
+    compose_txt = (ROOT / "deploy" / "docker" / "compose.yaml").read_text(encoding="utf-8")
+    env_ex_txt = (ROOT / "deploy" / "docker" / ".env.example").read_text(encoding="utf-8")
+    quadlet_txt = (ROOT / "deploy" / "podman" / "moatgate.container").read_text(encoding="utf-8")
+    install_txt = (ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+    for txt in (compose_txt, env_ex_txt, quadlet_txt, install_txt):
+        assert "MOATGATE_TRUSTED_PROXIES" in txt
+        assert "172.16.0.0/12" in txt
+    assert "10.88.0.0/16" in quadlet_txt
+
+    s = _make_settings(tmp_path, trusted_proxies="127.0.0.1")
+    app = create_app(s)
+    caplog.set_level("WARNING", logger="moatgate.session")
+    with TestClient(app, client=("198.51.100.9", 51000)) as untrusted_c:
+        for _ in range(2):
+            r = untrusted_c.post(
+                "/api/auth/login",
+                json={"username": "admin", "password": ADMIN_PW},
+                headers={"X-Forwarded-For": "203.0.113.55", "X-Forwarded-Proto": "https"},
+            )
+            assert r.status_code == 200
+            assert "Secure" not in r.headers.get("set-cookie", "")
+
+    xff_warnings = [rec for rec in caplog.records if "MOATGATE_TRUSTED_PROXIES" in rec.getMessage()]
+    assert len(xff_warnings) == 1
+    assert "198.51.100.9" in xff_warnings[0].getMessage()
+
+    # With Docker bridge CIDR trusted, 172.17.0.1 produces zero warnings and honors X-Forwarded-Proto
+    caplog.clear()
+    s2 = _make_settings(tmp_path / "d2", trusted_proxies="127.0.0.1,::1,172.16.0.0/12")
+    app2 = create_app(s2)
+    with TestClient(app2, client=("172.17.0.1", 51001)) as bridge_c:
+        r2 = bridge_c.post(
+            "/api/auth/login",
+            json={"username": "admin", "password": ADMIN_PW},
+            headers={"X-Forwarded-For": "203.0.113.55", "X-Forwarded-Proto": "https"},
+        )
+        assert r2.status_code == 200
+        assert "Secure" in r2.headers.get("set-cookie", "")
+    assert not [rec for rec in caplog.records if "MOATGATE_TRUSTED_PROXIES" in rec.getMessage()]
+
+
+# ---- S2-05: Symlinked update-request is logged, unlinked (not followed), and exits 0 ----
+def test_s2_05_helper_unlinks_symlinked_update_request_and_exits_cleanly(tmp_path):
+    helper_p = ROOT / "deploy" / "helper" / "moatgate-helper.sh"
+    helper_txt = helper_p.read_text(encoding="utf-8")
+    assert 'if [ -L "$REQ" ]; then' in helper_txt
+    assert 'rm -f "$REQ"' in helper_txt
+
+    bash = _find_bash()
+    if not bash:
+        return
+    data = tmp_path / "data"
+    (data / "control").mkdir(parents=True)
+    victim = tmp_path / "victim-target.txt"
+    victim.write_text("DO_NOT_DELETE_OR_READ", encoding="utf-8")
+    req_link = data / "control" / "update-request"
+    try:
+        os.symlink(victim, req_link)
+    except OSError:
+        return  # Windows without developer-mode symlink privilege
+
+    run = subprocess.run(
+        [bash, helper_p.as_posix(), "--engine", "fake", "--data", data.as_posix(), "--once"],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert run.returncode == 0, run.stderr
+    assert "SECURITY WARNING" in run.stderr
+    assert not req_link.exists() and not req_link.is_symlink()
+    assert victim.is_file() and victim.read_text(encoding="utf-8") == "DO_NOT_DELETE_OR_READ"
+
+
+# ---- S2-06: POST /api/auth/password throttles current_password brute-force ----
+def test_s2_06_change_password_throttles_current_password_bruteforce(tmp_path, monkeypatch):
+    monkeypatch.setenv("MOATGATE_LOGIN_MAX_ATTEMPTS", "3")
+    s = _make_settings(tmp_path)
+    app = create_app(s)
+    with TestClient(app) as c:
+        adm = _admin_headers(c)
+        assert c.post("/api/users", json={"username": "eve", "password": "eve-password-1", "role": "user"},
+                      headers=adm).status_code == 201
+
+    with TestClient(app) as c_adm, TestClient(app) as c_eve:
+        csrf_adm = _login(c_adm, "admin", ADMIN_PW)
+        for _ in range(3):
+            r = c_adm.post(
+                "/api/auth/password",
+                json={"current_password": "wrong-pw", "password": "new-password-123"},
+                headers=csrf_adm,
+            )
+            assert r.status_code == 401
+        r_429 = c_adm.post(
+            "/api/auth/password",
+            json={"current_password": ADMIN_PW, "password": "new-password-123"},
+            headers=csrf_adm,
+        )
+        assert r_429.status_code == 429
+        assert "retry-after" in {k.lower() for k in r_429.headers.keys()}
+
+        # Valid change before throttle limit succeeds and clears the failure counter
+        csrf_eve = _login(c_eve, "eve", "eve-password-1")
+        for _ in range(2):
+            assert c_eve.post(
+                "/api/auth/password",
+                json={"current_password": "wrong-pw", "password": "eve-password-2"},
+                headers=csrf_eve,
+            ).status_code == 401
+        assert c_eve.post(
+            "/api/auth/password",
+            json={"current_password": "eve-password-1", "password": "eve-password-2"},
+            headers=csrf_eve,
+        ).status_code == 200
+        # After clearing, eve can log in with the new password and again has a clean throttle budget
+        csrf_eve2 = _login(c_eve, "eve", "eve-password-2")
+        assert c_eve.post(
+            "/api/auth/password",
+            json={"current_password": "wrong-pw", "password": "eve-password-3"},
+            headers=csrf_eve2,
+        ).status_code == 401

@@ -6,8 +6,8 @@ The container can't replace itself and gets no engine socket. It asks the host h
   ``{"id", "action": "update"|"rollback", "version", "digest", "backup", "requested", "reapply_plan"}``
 - ``/data/control/update-result`` (written by the helper):
   ``{"id", "status": "updated"|"rolled_back"|"failed"|"refused", "version", "detail", "log_tail", "finished"}``
-- ``/data/control/helper.json`` (written by the helper at start and after each run):
-  ``{"engine": "podman"|"docker"|"fake", "version", "heartbeat"}``
+- ``/data/control/helper.json`` (written by the helper at start, periodically, and after each run):
+  ``{"engine": "podman"|"docker"|"fake", "version", "mode": "oneshot"|"loop"|"fake", "heartbeat"}``
 
 The helper verifies the digest against the minisign-signed ``releases.yaml`` of the index, checks that the backup
 exists, pulls, switches, health-checks, and rolls back (image + DB backup) on failure. See docs/host-helper-protocol.md.
@@ -78,9 +78,15 @@ class Updater:
         hb = data.get("heartbeat")
         if isinstance(hb, bool) or not isinstance(hb, (int, float)):
             return None
-        age = time.time() - float(hb)
-        if age > self._helper_max_age_s():
-            return None
+        mode = str(data.get("mode") or "").strip().lower()
+        # Systemd PathExists=update-request helpers run in "oneshot" mode (refreshed by
+        # moatgate-helper-heartbeat.timer); never deadlock updates if a timer tick lags or only
+        # the path unit is enabled. Continuous helpers (loop/fake/legacy) must heartbeat within
+        # _helper_max_age_s() (default 60 s).
+        if mode != "oneshot":
+            age = time.time() - float(hb)
+            if age > self._helper_max_age_s():
+                return None
         return data
 
     def last_result(self) -> dict | None:
@@ -183,7 +189,9 @@ class Updater:
             b = self.backup(f"before {action} to {rel['version']}")
             self.state["backup"] = str(b)
             self.state["phase"] = "waiting_for_helper"
-            self.res.unlink(missing_ok=True)
+            # Do NOT unlink self.res here: inside sticky 1775 $DATA/control, update-result is owned by root
+            # (written by moatgate-helper.sh), so unlinking it as the unprivileged moatgate user raises EPERM.
+            # Instead, match results strictly by request id (rid) and let the host helper clear/replace update-result.
             atomic_write(self.req, {"id": rid, "action": action, "version": rel["version"],
                                     "digest": rel.get("image_digest"), "backup": str(b), "requested": time.time(),
                                     "reapply_plan": reapply})
@@ -228,13 +236,13 @@ async def fake_helper_loop(ctl_dir: Path, updater: Updater) -> None:
     'bad' simulates a failed health check -> rolled_back."""
     req, res = ctl_dir / "update-request", ctl_dir / "update-result"
     last_hb = time.time()
-    atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": last_hb})
+    atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "mode": "fake", "heartbeat": last_hb})
     while True:
         await asyncio.sleep(0.2)
         now = time.time()
         if now - last_hb >= 10.0:
             last_hb = now
-            atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": last_hb})
+            atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "mode": "fake", "heartbeat": last_hb})
         if not req.is_file():
             continue
         try:
@@ -254,4 +262,4 @@ async def fake_helper_loop(ctl_dir: Path, updater: Updater) -> None:
                    "detail": f"fake: now on {r['version']} ({r.get('digest')})", "log_tail": []}
         out["finished"] = time.time()
         atomic_write(res, out)
-        atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "heartbeat": time.time()})
+        atomic_write(ctl_dir / "helper.json", {"engine": "fake", "version": "fake-1", "mode": "fake", "heartbeat": time.time()})

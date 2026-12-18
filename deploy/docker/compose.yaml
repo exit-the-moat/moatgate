@@ -27,6 +27,7 @@ services:
       - "127.0.0.1:${MOATGATE_PORT:-8090}:8090" # localhost by default; expose via the host's reverse proxy
     environment:
       MOATGATE_DATA: /data
+      MOATGATE_TRUSTED_PROXIES: ${MOATGATE_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]
       interval: 15s

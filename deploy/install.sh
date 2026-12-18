@@ -76,7 +76,7 @@ else
       echo "    devices: []                                   # no cards found at install time"
     fi
     sed -n '/^    volumes:/,$p' "$HERE/docker/compose.yaml"; } | put "$COMPOSE_DIR/compose.yaml" 0644
-  printf 'MOATGATE_IMAGE=%s\nMOATGATE_DATA=%s\nMOATGATE_PORT=%s\nTT_DEVICE_GID=%s\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
+  printf 'MOATGATE_IMAGE=%s\nMOATGATE_DATA=%s\nMOATGATE_PORT=%s\nTT_DEVICE_GID=%s\nMOATGATE_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
     | put "$COMPOSE_DIR/.env" 0600
 fi
 
@@ -87,11 +87,17 @@ put /etc/moatgate/index.pub 0644 < "$PUBKEY"
 sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" -e "s|@COMPOSE_DIR@|$COMPOSE_DIR|g" -e "s|@INDEX_ARG@|${INDEX_URL:+--index-url $INDEX_URL}|g" \
     -e "s|@PORT@|$PORT|g" "$HERE/helper/moatgate-helper.service" | put /etc/systemd/system/moatgate-helper.service 0644
 sed -e "s|@DATA@|$DATA|g" "$HERE/helper/moatgate-helper.path" | put /etc/systemd/system/moatgate-helper.path 0644
+sed -e "s|@ENGINE@|$ENGINE|g" -e "s|@DATA@|$DATA|g" "$HERE/helper/moatgate-helper-heartbeat.service" \
+    | put /etc/systemd/system/moatgate-helper-heartbeat.service 0644
+put /etc/systemd/system/moatgate-helper-heartbeat.timer 0644 < "$HERE/helper/moatgate-helper-heartbeat.timer"
+if [ "$DRY" != 1 ]; then
+  /usr/local/libexec/moatgate-helper.sh --engine "$ENGINE" --data "$DATA" --once --heartbeat-only || true
+fi
 
 say "done. Start it with:"
 if [ "$ENGINE" = podman ]; then
-  echo "  systemctl daemon-reload && systemctl start moatgate && systemctl enable --now moatgate-helper.path"
+  echo "  systemctl daemon-reload && systemctl start moatgate && systemctl enable --now moatgate-helper.path moatgate-helper-heartbeat.timer"
 else
-  echo "  systemctl daemon-reload && (cd $COMPOSE_DIR && docker compose up -d --wait) && systemctl enable --now moatgate-helper.path"
+  echo "  systemctl daemon-reload && (cd $COMPOSE_DIR && docker compose up -d --wait) && systemctl enable --now moatgate-helper.path moatgate-helper-heartbeat.timer"
 fi
 echo "  The admin password is printed once in the container log at first start."

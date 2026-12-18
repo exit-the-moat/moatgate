@@ -8,7 +8,7 @@ Quadlet, Docker Compose), one result format.
 
 | File | Written by | Content |
 |---|---|---|
-| `helper.json` | helper, at start and after each run | `{"engine": "podman"\|"docker"\|"fake", "version": "1", "heartbeat": <unix s>}` |
+| `helper.json` | helper, at start, periodically (<=15s in loop mode; timer in systemd mode), and after each run | `{"engine": "podman"\|"docker"\|"fake", "version": "1", "mode": "oneshot"\|"loop"\|"fake", "heartbeat": <unix s>}` |
 | `update-request` | Moatgate (atomic rename) | `{"id", "action": "update"\|"rollback", "version", "digest": "sha256:…", "backup": "/data/backups/<time>", "requested", "reapply_plan"}` |
 | `update-result` | helper (atomic rename) | `{"id", "status", "version", "detail", "log_tail": [...], "finished"}` |
 

@@ -18,6 +18,8 @@ Volume=/etc/localtime:/etc/localtime:ro
 PodmanArgs=--ipc=host
 SecurityLabelDisable=true
 PublishPort=127.0.0.1:8090:8090
+# Trust host reverse proxy arriving via Podman bridge NAT (override if your proxy uses another subnet).
+Environment=MOATGATE_TRUSTED_PROXIES=127.0.0.1,::1,10.88.0.0/16,172.16.0.0/12
 HealthCmd=curl -fsS http://127.0.0.1:8090/api/health
 HealthInterval=15s
 HealthTimeout=5s

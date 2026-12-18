@@ -3,27 +3,31 @@
 #
 # Moatgate (in the container) writes   $DATA/control/update-request   (JSON: id, action, version, digest, backup)
 # this helper answers in                 $DATA/control/update-result    (JSON: id, status, version, detail, log_tail)
-# and announces itself in                $DATA/control/helper.json      (JSON: engine, version, heartbeat)
+# and announces itself in                $DATA/control/helper.json      (JSON: engine, version, mode, heartbeat)
 #
 # Steps: verify the digest against the minisign-signed index (releases list) -> remember the previous image ->
 # check the backup exists -> pull -> switch -> health check (healthy + /api/health reports the version) ->
 # on failure roll back (previous image + DB backup). The container never gets an engine socket.
 #
-# Usage:  moatgate-helper.sh --engine podman|docker|fake --data /path/to/data [--once]
+# Usage:  moatgate-helper.sh --engine podman|docker|fake --data /path/to/data [--once] [--heartbeat-only]
 #         [--compose-dir /opt/moatgate] [--unit moatgate] [--pubkey /etc/moatgate/index.pub]
 #         [--index-url URL[,URL...]]   (index.json + .minisig; default index.moatgate.app, then GitHub raw)
-# Run by the systemd path unit (moatgate-helper.path) whenever update-request appears.
+# Run by the systemd path unit (moatgate-helper.path) whenever update-request appears, and periodically by
+# moatgate-helper-heartbeat.timer (--heartbeat-only). In loop mode (without --once), emits a heartbeat every <= 15 s.
 # `--engine fake` changes nothing on the host; it exists to test the request/result protocol.
 set -euo pipefail
 
-ENGINE=""; DATA=""; ONCE=0; COMPOSE_DIR="/opt/moatgate"; UNIT="moatgate"
+ENGINE=""; DATA=""; ONCE=0; HEARTBEAT_ONLY=0; COMPOSE_DIR="/opt/moatgate"; UNIT="moatgate"
 PUBKEY="/etc/moatgate/index.pub"; INDEX_URL="${MOATGATE_INDEX_URL:-}"; PORT="${MOATGATE_PORT:-8090}"
 QUADLET="/etc/containers/systemd/moatgate.container"; HELPER_VERSION="1"
+HEARTBEAT_INTERVAL="${MOATGATE_HELPER_HEARTBEAT_S:-10}"
+POLL_INTERVAL="${MOATGATE_HELPER_POLL_S:-2}"
 while [ $# -gt 0 ]; do
   case "$1" in
     --engine) ENGINE="$2"; shift 2;;
     --data) DATA="$2"; shift 2;;
     --once) ONCE=1; shift;;
+    --heartbeat-only) HEARTBEAT_ONLY=1; ONCE=1; shift;;
     --compose-dir) COMPOSE_DIR="$2"; shift 2;;
     --unit) UNIT="$2"; shift 2;;
     --pubkey) PUBKEY="$2"; shift 2;;
@@ -33,6 +37,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -n "$ENGINE" ] && [ -n "$DATA" ] || { echo "need --engine and --data" >&2; exit 2; }
+if [ "$ONCE" = 1 ]; then HELPER_MODE="oneshot"; else HELPER_MODE="loop"; fi
 CTL="$DATA/control"; REQ="$CTL/update-request"; RES="$CTL/update-result"
 PY=""; for c in python3 python; do if command -v "$c" >/dev/null && "$c" -c "pass" 2>/dev/null; then PY="$c"; break; fi; done
 [ -n "$PY" ] || { echo "python3 is required on the host" >&2; exit 2; }
@@ -119,16 +124,16 @@ PYEOF
 }
 
 heartbeat() {
-  "$PY" - "$CTL" "$STAGE_DIR" "$ENGINE" "$HELPER_VERSION" <<'PYEOF'
+  "$PY" - "$CTL" "$STAGE_DIR" "$ENGINE" "$HELPER_VERSION" "$HELPER_MODE" <<'PYEOF'
 import errno, json, os, secrets, sys, tempfile, time
-ctl_dir, stage_dir, engine, ver = sys.argv[1:5]
+ctl_dir, stage_dir, engine, ver, mode = sys.argv[1:6]
 if os.path.islink(ctl_dir):
     raise SystemExit(f"refusing symlink control dir: {ctl_dir}")
 ctl_real = os.path.realpath(ctl_dir)
 target = os.path.join(ctl_real, "helper.json")
 if os.path.islink(target):
     raise SystemExit(f"refusing symlink target: {target}")
-payload = json.dumps({"engine": engine, "version": ver, "heartbeat": time.time()}).encode("utf-8")
+payload = json.dumps({"engine": engine, "version": ver, "mode": mode, "heartbeat": time.time()}).encode("utf-8")
 fd, staged = tempfile.mkstemp(prefix="helper.json.", dir=stage_dir)
 try:
     with os.fdopen(fd, "wb") as f:
@@ -260,9 +265,14 @@ logs_tail() {
 
 handle() {
   local id action version digest backup prev img backups_root backup_real db_backup_real req_staged
-  if [ -L "$CTL" ] || [ -L "$REQ" ]; then
-    echo "refusing symlink update-request or control dir" >&2
+  if [ -L "$CTL" ]; then
+    echo "SECURITY WARNING: refusing symlink control dir: $CTL" >&2
     return 1
+  fi
+  if [ -L "$REQ" ]; then
+    echo "SECURITY WARNING: refusing and unlinking symlinked update-request: $REQ" >&2
+    rm -f "$REQ"
+    return 0
   fi
   req_staged="$STAGE_DIR/update-request.processing"
   "$PY" - "$REQ" "$req_staged" <<'PYEOF'
@@ -278,6 +288,11 @@ with open(dst, "wb") as wf:
     wf.write(data)
 PYEOF
   rm -f "$REQ"
+  # Clear any previous non-symlink update-result as host helper (root) so the container
+  # never needs to unlink root-owned files inside sticky 1775 $DATA/control.
+  if [ -f "$RES" ] && [ ! -L "$RES" ]; then
+    rm -f "$RES"
+  fi
   id="$(json_get "$req_staged" id)"; action="$(json_get "$req_staged" action)"; version="$(json_get "$req_staged" version)"
   digest="$(json_get "$req_staged" digest)"; backup="$(json_get "$req_staged" backup)"
   if ! msg="$(verify_digest "$version" "$digest" 2>&1)"; then
@@ -332,13 +347,38 @@ PYEOF
 }
 
 mkdir -p "$CTL"
-heartbeat
-if [ "$ONCE" = 1 ]; then
-  [ -f "$REQ" ] && [ ! -L "$REQ" ] && handle
+if [ "$HEARTBEAT_ONLY" = 1 ]; then
   heartbeat
   exit 0
 fi
+heartbeat
+if [ "$ONCE" = 1 ]; then
+  if [ -L "$REQ" ]; then
+    echo "SECURITY WARNING: refusing and unlinking symlinked update-request: $REQ" >&2
+    rm -f "$REQ"
+    heartbeat
+    exit 0
+  fi
+  if [ -f "$REQ" ]; then
+    handle
+  fi
+  heartbeat
+  exit 0
+fi
+last_hb="$(date +%s)"
 while true; do  # without systemd: poll
-  [ -f "$REQ" ] && [ ! -L "$REQ" ] && handle && heartbeat
-  sleep 2
+  if [ -L "$REQ" ]; then
+    echo "SECURITY WARNING: refusing and unlinking symlinked update-request: $REQ" >&2
+    rm -f "$REQ"
+  elif [ -f "$REQ" ]; then
+    handle
+    heartbeat
+    last_hb="$(date +%s)"
+  fi
+  now="$(date +%s)"
+  if [ $(( now - last_hb )) -ge "$HEARTBEAT_INTERVAL" ]; then
+    heartbeat
+    last_hb="$now"
+  fi
+  sleep "$POLL_INTERVAL"
 done

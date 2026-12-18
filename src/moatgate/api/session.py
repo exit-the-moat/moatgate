@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -12,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr
 from ..auth import SESSION_COOKIE, SESSION_TTL_S, Principal, get_principal, require_admin
 from ..errors import APIError
 
+log = logging.getLogger("moatgate.session")
 router = APIRouter(prefix="/api")
 
 ModalityLiteral = Literal["chat", "tts", "stt", "image", "video", "music", "embed", "rerank", "classify", "other"]
@@ -39,6 +41,21 @@ def _is_trusted_proxy(host: str | None, spec: str) -> bool:
     return False
 
 
+def _warn_untrusted_xff_once(request: Request, direct: str | None, trusted: str) -> None:
+    if not request.headers.get("x-forwarded-for") and not request.headers.get("x-forwarded-proto"):
+        return
+    if getattr(request.app.state, "_warned_untrusted_xff", False):
+        return
+    request.app.state._warned_untrusted_xff = True
+    log.warning(
+        "ignoring X-Forwarded-For/X-Forwarded-Proto from untrusted peer %s "
+        "(MOATGATE_TRUSTED_PROXIES=%r); add your reverse proxy or container bridge CIDR "
+        "to MOATGATE_TRUSTED_PROXIES if Moatgate is behind a reverse proxy",
+        direct or "unknown",
+        trusted,
+    )
+
+
 def _client_ip(request: Request) -> str:
     direct = request.client.host if request.client else "unknown"
     settings = getattr(request.app.state, "settings", None)
@@ -52,6 +69,8 @@ def _client_ip(request: Request) -> str:
                     return hop
             if parts:
                 return parts[0]
+    else:
+        _warn_untrusted_xff_once(request, direct, trusted)
     return direct
 
 
@@ -70,6 +89,8 @@ def _cookie_secure(request: Request) -> bool:
         proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
         if proto == "https":
             return True
+    else:
+        _warn_untrusted_xff_once(request, direct, trusted)
     return False
 
 
@@ -241,8 +262,16 @@ async def change_password(body: PasswordBody, request: Request, p: Principal = D
     if p.via != "session":
         raise APIError(403, "permission_error", "password change requires a user session (API keys cannot change passwords)")
     store = request.app.state.auth
+    client_ip = _client_ip(request)
+    uname_key = p.name if len(p.name) <= 64 else hashlib.sha256(p.name.encode("utf-8")).hexdigest()
+    user_bucket = f"password:{uname_key}"
+    ip_user_bucket = f"login:ip:{client_ip}:{uname_key}"
+    store.check_auth_throttle(user_bucket, ip_user_bucket)
     if not store.check_password(body.current_password, username=p.name):
+        store.record_auth_failure(user_bucket, ip_user_bucket)
+        request.app.state.db.event("auth.password_change_failed", {"username": p.name}, p.name)
         raise APIError(401, "authentication_error", "current password is incorrect")
+    store.clear_auth_failures(user_bucket, ip_user_bucket)
     store.set_password(body.password, username=p.name)
     request.app.state.db.event("auth.password_changed", {"username": p.name}, p.name)
     return {"ok": True}

@@ -1,0 +1,6 @@
+[Unit]
+Description=Moatgate update helper heartbeat (updates /data/control/helper.json)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/moatgate-helper.sh --engine @ENGINE@ --data @DATA@ --once --heartbeat-only
