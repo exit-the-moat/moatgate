@@ -31,7 +31,9 @@ Usage::
 
 from __future__ import annotations
 
+import atexit
 import os
+import signal
 import sys
 import threading
 import time
@@ -55,6 +57,7 @@ class Runner:
         self._shutdown_hooks: list[Callable[[], None]] = []
         self._shutting_down = False
         self._closed = False
+        self._unclean = False
         self._server = None
         self.app = FastAPI(title=f"moatgate runner {name}", docs_url=None, redoc_url=None)
         self.metrics: dict[str, float] = {}
@@ -180,7 +183,8 @@ class Runner:
                 if load:
                     load(self)
                 if self.state["phase"] != "failed":
-                    self.set_ready()
+                    if not (self._shutting_down or self._closed):
+                        self.set_ready()
             except SystemExit as e:
                 self.fail(f"load exited ({e.code})")
                 if exit_on_load_failure:
@@ -191,6 +195,7 @@ class Runner:
                 if exit_on_load_failure:
                     server.should_exit = True
 
+        atexit.register(self.close)
         threading.Thread(target=_load, name="load", daemon=True).start()
         self.log(f"listening on {addr}")
         try:
@@ -200,17 +205,31 @@ class Runner:
         finally:
             self.close()
 
+    def mark_unclean(self) -> None:
+        """Mark shutdown unclean so close() suppresses close_marker and triggers card reset."""
+        self._unclean = True
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        clean = True
+        # Shield close hooks (e.g. HttpBridgeAdapter.stop_backend) from a late SIGTERM
+        # arriving after uvicorn restores default signal handlers, so child process
+        # groups are reliably SIGKILLed before the runner exits.
+        if os.name == "posix" and threading.current_thread() is threading.main_thread():
+            try:
+                signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        clean = not self._unclean
         for fn in self._close_hooks:
             try:
                 fn()
             except Exception:  # noqa: BLE001
                 traceback.print_exc()
                 clean = False
+        if self._unclean:
+            clean = False
         if clean and os.environ.get("MOATGATE_FAKE_UNCLEAN_STOP") != "1":
             print(self.close_marker, flush=True)
         sys.stdout.flush()

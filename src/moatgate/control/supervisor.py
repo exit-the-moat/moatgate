@@ -382,7 +382,9 @@ class Supervisor:
                     shutdown_ok = True
                 except httpx.HTTPError:
                     shutdown_ok = False
-            grace = min(20.0, timeout_s) if shutdown_ok else 0.0
+            # Leave comfortable headroom over HttpBridgeAdapter.stop_backend() (default 8s grace + 5s reap)
+            # while still reserving post-SIGTERM time within timeout_s before SIGKILL.
+            grace = min(20.0, timeout_s * 0.6) if shutdown_ok else 0.0
             if grace > 0:
                 try:
                     await asyncio.wait_for(asyncio.to_thread(proc.wait), grace)

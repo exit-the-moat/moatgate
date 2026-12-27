@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import shutil
+import tempfile
 import time
 from pathlib import Path
 
@@ -300,13 +301,26 @@ class PluginStore:
             return {"ok": True, "detail": "plugin has no fake mode; self-test skipped"}
         from ..plugins.registry import Plugin
         topo = next((t for t in m.topologies if t.cards == 0), m.topologies[0])
-        inst = Instance(plugin=Plugin(m, path, "installed", "selftest"), topology=topo, cards=[])
-        try:
-            self.sup.start(inst, fake=True)
-            res = await self.sup.wait_ready(inst, 60, fake=True)
-            clean = await self.sup.stop(inst, 15)
-        except Exception as ex:  # noqa: BLE001
-            res, clean = f"error: {ex}", False
+        with tempfile.TemporaryDirectory(prefix=f"moatgate-smoke-{pid}-", ignore_cleanup_errors=True) as tmp_cache:
+            inst = Instance(
+                plugin=Plugin(m, path, "installed", "selftest"),
+                topology=topo,
+                cards=[],
+                extra_env={"MOATGATE_CACHE_DIR": tmp_cache},
+            )
+            res, clean = "error", False
+            try:
+                self.sup.start(inst, fake=True)
+                res = await self.sup.wait_ready(inst, 60, fake=True)
+                clean = await self.sup.stop(inst, 15)
+            except Exception as ex:  # noqa: BLE001
+                res, clean = f"error: {ex}", False
+            finally:
+                if inst.alive():
+                    try:
+                        await self.sup.stop(inst, 15)
+                    except Exception:  # noqa: BLE001
+                        pass
         ok = res == "ready" and clean
         out = {"ok": ok, "detail": f"fake runner: {res}, close {'clean' if clean else 'unclean'}",
                "log_tail": list(inst.tail)[-20:]}
@@ -341,22 +355,26 @@ class PluginStore:
             target_dir = p.path / suite
             if not target_dir.is_dir():
                 continue
-            proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "pytest", "-q", str(suite),
-                cwd=str(p.path),
-                env=clean_subprocess_env({"PYTHONUNBUFFERED": "1"}, strict=(suite == "tests/fake")),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.STDOUT,
-            )
-            try:
-                stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
-                rc = proc.returncode
-                text = stdout_b.decode("utf-8", errors="replace")
-            except asyncio.TimeoutError:
-                proc.kill()
-                await proc.wait()
-                rc = -1
-                text = f"{suite} timed out after 120s"
+            with tempfile.TemporaryDirectory(prefix=f"moatgate-smoke-pytest-{pid}-") as tmp_cache:
+                suite_env = {"PYTHONUNBUFFERED": "1"}
+                if suite == "tests/fake":
+                    suite_env["MOATGATE_CACHE_DIR"] = tmp_cache
+                proc = await asyncio.create_subprocess_exec(
+                    sys.executable, "-m", "pytest", "-q", str(suite),
+                    cwd=str(p.path),
+                    env=clean_subprocess_env(suite_env, strict=(suite == "tests/fake")),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.STDOUT,
+                )
+                try:
+                    stdout_b, _ = await asyncio.wait_for(proc.communicate(), timeout=120)
+                    rc = proc.returncode
+                    text = stdout_b.decode("utf-8", errors="replace")
+                except asyncio.TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+                    rc = -1
+                    text = f"{suite} timed out after 120s"
             step_ok = rc == 0
             if not step_ok:
                 overall_ok = False

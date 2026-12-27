@@ -21,6 +21,7 @@ import logging
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..config import Settings
@@ -39,6 +40,33 @@ STEPS = [
     ("warmup", "Warm-up", "the workload's own warm-up doubles as the health check"),
     ("serve", "Serve", "endpoints go live, queue opens"),
 ]
+
+
+_SMOKE_ONLY_MARKERS = frozenset({".fake_cache_built", ".fake_fail_count"})
+
+
+def _has_warm_cache(cache_dir: Path, *, fake: bool = False) -> bool:
+    """Return True only if ``cache_dir`` contains at least one non-empty real cache file.
+
+    Empty directories (or dirs with only empty subdirs / fake smoke markers in real mode)
+    must still be treated as cold builds so first-time cache builds stay serialized.
+    """
+    if not cache_dir.is_dir():
+        return False
+    for p in cache_dir.rglob("*"):
+        try:
+            if not p.is_file():
+                continue
+            if not fake and p.name in _SMOKE_ONLY_MARKERS:
+                continue
+            rel_parts = p.relative_to(cache_dir).parts
+            if rel_parts and (rel_parts[0] == "native" or rel_parts[0].startswith("ttlogs_")):
+                continue
+            if p.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 class PlanError(Exception):
@@ -337,9 +365,14 @@ class Controller:
             sw.item(i.key).update(state=i.state, detail="closed cleanly" if clean else "no close marker: unclean")
             sw.say(f"stopped {i.key}: {'clean' if clean else 'UNCLEAN (no close marker)'}")
 
+    def _is_cold_build(self, inst: Instance) -> bool:
+        if not inst.cards:
+            return False
+        cache_dir = self.settings.cache_dir / inst.plugin.id / cache_key(inst.plugin, inst.topology)
+        return not _has_warm_cache(cache_dir, fake=self.settings.fake)
+
     async def _start_all(self, sw: Switch, new: list[Instance], inv: Inventory) -> list[tuple[Instance, bool]]:
-        first_build = [i for i in new if not (self.settings.cache_dir / i.plugin.id
-                                               / cache_key(i.plugin, i.topology)).exists() and i.cards]
+        first_build = [i for i in new if self._is_cold_build(i)]
         rest = [i for i in new if i not in first_build]
         for i in new:
             self._starting[i.key] = i
@@ -379,7 +412,10 @@ class Controller:
                 sw.publish()
 
             exp, _ = self.expected_load_s(inst.plugin.id, inst.topology.name)
-            timeout = max(600.0, 3 * (exp or 0)) if not self.settings.fake else 120.0
+            cold_floor = 0.0
+            if self._is_cold_build(inst) and inst.topology.load_min and inst.topology.load_min.cold:
+                cold_floor = 3.0 * float(inst.topology.load_min.cold) * 60.0
+            timeout = max(600.0, 3 * (exp or 0), cold_floor) if not self.settings.fake else 120.0
             res = await self.sup.wait_ready(inst, timeout, progress)
             progress()
             if res == "ready":
@@ -391,7 +427,7 @@ class Controller:
                 return True
             tail = " | ".join(list(inst.tail)[-3:])
             if inst.alive():
-                await self.sup.stop(inst, timeout_s=10)
+                await self.sup.stop(inst, timeout_s=25)
             if res == "open_failure" and attempt == 1 and inst.cards:
                 group = sorted({g for c in inst.cards for g in inv.reset_group(c)})
                 live_and_starting = {**self.actual, **self._starting}

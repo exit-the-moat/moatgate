@@ -12,6 +12,7 @@ Two reusable bridge patterns:
 from __future__ import annotations
 
 import asyncio
+import atexit
 import base64
 import json
 import os
@@ -73,6 +74,26 @@ def _resolve_command(cmd_env_var: str, default_candidates: list[Path | str],
     return None
 
 
+DEFAULT_BACKEND_STOP_GRACE_S = 8.0
+
+
+def _backend_stop_grace_s(override: float | None = None) -> float:
+    """SIGTERM grace window for HttpBridgeAdapter.stop_backend() before escalating to SIGKILL.
+
+    Strictly shorter than Supervisor.stop()'s grace deadline so the runner always SIGKILLs
+    a hung backend process group before the supervisor kills the runner itself.
+    """
+    if override is not None:
+        return max(0.1, float(override))
+    raw = os.environ.get("MOATGATE_BACKEND_STOP_GRACE_S", "").strip()
+    if raw:
+        try:
+            return max(0.1, float(raw))
+        except ValueError:
+            pass
+    return DEFAULT_BACKEND_STOP_GRACE_S
+
+
 class HttpBridgeAdapter:
     """Bridges ``Runner`` HTTP/SSE routes to a managed upstream server subprocess."""
 
@@ -80,21 +101,25 @@ class HttpBridgeAdapter:
                  health_paths: tuple[str, ...] = ("/health", "/v1/models"),
                  routes: tuple[str, ...] = ("/v1/chat/completions", "/v1/completions", "/tokenize",
                                             "/v1/audio/speech", "/v1/images/generations"),
-                 startup_timeout_s: float = 1800.0):
+                 startup_timeout_s: float = 1800.0,
+                 stop_grace_s: float | None = None):
         self.runner = runner
         self.cmd_env_var = cmd_env_var
         self.script_candidates = list(script_candidates or [])
         self.health_paths = health_paths
         self.routes = routes
         self.startup_timeout_s = startup_timeout_s
+        self.stop_grace_s = stop_grace_s
         self.backend_port = _free_port()
         self.backend_url = f"http://127.0.0.1:{self.backend_port}"
         self.proc: subprocess.Popen | None = None
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=None, write=120.0, pool=None))
         self._stop_requested = False
+        self._stop_lock = threading.Lock()
 
         self._mount_routes()
         self.runner.on_close(self.stop_backend)
+        atexit.register(self.stop_backend)
 
     def _mount_routes(self) -> None:
         for route in self.routes:
@@ -151,7 +176,10 @@ class HttpBridgeAdapter:
         popen_kw: dict[str, Any] = {}
         if os.name == "posix":
             popen_kw["start_new_session"] = True
-        self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **popen_kw)
+        with self._stop_lock:
+            if self._stop_requested:
+                return
+            self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **popen_kw)
 
         last_activity = [time.monotonic()]
 
@@ -193,34 +221,52 @@ class HttpBridgeAdapter:
                     except Exception:  # noqa: BLE001
                         pass
                 time.sleep(0.5)
+        if self._stop_requested:
+            return
         raise RuntimeError(
             f"upstream backend timed out after {int(time.monotonic() - t_start)}s "
             f"(idle {int(time.monotonic() - last_activity[0])}s, limit {self.startup_timeout_s}s)"
         )
 
     def stop_backend(self) -> None:
-        self._stop_requested = True
-        if self.proc and self.proc.poll() is None:
+        with self._stop_lock:
+            self._stop_requested = True
+            proc = self.proc
+            if proc is None:
+                return
+            if proc.poll() is not None:
+                if proc.returncode not in (0, None):
+                    self.runner.mark_unclean()
+                return
+            grace_s = _backend_stop_grace_s(self.stop_grace_s)
             if os.name == "posix":
                 try:
-                    os.killpg(self.proc.pid, signal.SIGTERM)
+                    os.killpg(proc.pid, signal.SIGTERM)
                 except ProcessLookupError:
-                    pass
+                    return
                 except OSError:
-                    self.proc.terminate()
+                    proc.terminate()
             else:
-                self.proc.terminate()
+                proc.terminate()
             try:
-                self.proc.wait(timeout=20)
+                rc = proc.wait(timeout=grace_s)
+                if rc not in (0, None):
+                    self.runner.mark_unclean()
             except subprocess.TimeoutExpired:
+                self.runner.mark_unclean()
                 if os.name == "posix":
                     try:
-                        os.killpg(self.proc.pid, signal.SIGKILL)
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
                     except OSError:
-                        self.proc.kill()
+                        proc.kill()
                 else:
-                    self.proc.kill()
-                self.proc.wait(timeout=5)
+                    proc.kill()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
 
 
 class CliJobAdapter:
