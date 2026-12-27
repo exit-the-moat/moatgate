@@ -604,6 +604,7 @@ def test_h2_01_operator_env_prefixes_survive_and_secrets_stripped(monkeypatch):
         "FLASH_CODE_DIR": "/opt/flash",
         "Q4_CODE_DIR": "/opt/q4",
         "Q4_QUANT": "bf4_bf8",
+        "Q38_WORK_DIR": "/opt/q38",
         "LTX_WORK_DIR": "/opt/ltx",
         "H3_ROOT_DIR": "/opt/h3",
         "DRAMA3_WORK_DIR": "/opt/drama3",

@@ -8,6 +8,7 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 import yaml
 from fastapi.testclient import TestClient
 
@@ -46,6 +47,10 @@ def test_bug04_card_links_env_override_and_parse(monkeypatch):
     assert [(l.a, l.b) for l in pair4] == [(0, 1), (2, 3)]
     custom = _parse_links("0-3,3-1,1-2,2-0", 4)
     assert [(l.a, l.b) for l in custom] == [(0, 3), (3, 1), (1, 2), (2, 0)]
+    suffixed = _parse_links("0-3:2c,3-1:4,1-2,2-0", 4)
+    assert [(l.a, l.b, l.channels) for l in suffixed] == [(0, 3, 2), (3, 1, 4), (1, 2, None), (2, 0, None)]
+    with pytest.raises(ValueError):
+        _parse_links("0-3:bad", 4)
 
     # Verify detect_inventory applies MOATGATE_CARD_LINKS when tt-smi omits links
     sample_ttsmi = json.dumps({

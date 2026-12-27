@@ -82,6 +82,7 @@ ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
     "TTNN_",
     "FLASH_",
     "Q4_",
+    "Q38_",
     "LTX_",
     "H3_",
     "H3IMG_",

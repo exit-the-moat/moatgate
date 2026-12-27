@@ -111,13 +111,25 @@ def _parse_links(spec: str, n: int, card_ids: list[int] | None = None) -> list[L
     elif spec_norm in ("", "none"):
         pairs = []
     else:
-        pairs = []
+        links_out: list[Link] = []
+        default_ch = 4 if len(ids) == 2 else None
         for p in spec.split(","):
             tok = p.strip()
             if not tok or "-" not in tok:
                 continue
+            ch = default_ch
+            if ":" in tok:
+                tok, suf = tok.split(":", 1)
+                suf = suf.strip().lower()
+                if suf.isdigit():
+                    ch = int(suf)
+                elif suf.endswith("c") and suf[:-1].isdigit():
+                    ch = int(suf[:-1])
+                else:
+                    raise ValueError(f"invalid link suffix in {p.strip()!r}")
             a_s, b_s = tok.split("-", 1)
-            pairs.append((int(a_s.strip()), int(b_s.strip())))
+            links_out.append(Link(int(a_s.strip()), int(b_s.strip()), channels=ch))
+        return links_out
     return [Link(a, b, channels=4 if len(ids) == 2 else None) for a, b in pairs]
 
 
