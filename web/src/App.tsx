@@ -141,6 +141,7 @@ export default function App() {
   const isAdmin = me?.is_admin ?? false;
   const statePath = authed && me ? (isAdmin ? "/api/state" : "/api/state/me") : null;
   const state = usePoll<StateInfo>(statePath, 2500);
+  const lastKnownBoard = useRef<string | null>(null);
 
   useEffect(() => {
     api<{ name: string; role: string; is_admin?: boolean }>("/api/auth/me")
@@ -171,6 +172,9 @@ export default function App() {
   if (!authed) return <Login onDone={() => setAuthed(true)} />;
 
   const inv = state.data?.inventory;
+  const detectedBoard = inv?.cards.find((c) => c.board && c.board !== "unknown")?.board ?? null;
+  if (detectedBoard) lastKnownBoard.current = detectedBoard;
+  const boardLabel = detectedBoard ?? lastKnownBoard.current ?? inv?.cards[0]?.board ?? "card";
   const navItems = isAdmin ? NAV : USER_NAV;
   const effectivePage = isAdmin ? page : (page === "outputs" ? "outputs" : "playground");
   const active = effectivePage === "switch" ? "plan" : effectivePage;
@@ -195,7 +199,7 @@ export default function App() {
           {isAdmin && inv ? (
             <>
               <span>{inv.host_cpu_threads} CPU threads · {inv.host_ram_gb} GB RAM</span>
-              <span>{inv.cards.length} × {inv.cards[0]?.board ?? "card"} {inv.fake ? "(fake)" : "detected"}</span>
+              <span>{inv.cards.length} × {boardLabel} {inv.fake ? "(fake)" : "detected"}</span>
             </>
           ) : isAdmin ? (
             <span>…</span>

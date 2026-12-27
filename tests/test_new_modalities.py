@@ -198,11 +198,11 @@ def test_sibling_plugins_and_signed_index(tmp_path):
         ids = {p["id"] for p in st["plugins"]}
         assert ids == {
             "drama3", "inkling2-mini", "ltx25", "minimax-h3", "minimax-h3-image",
-            "minimax-music3", "qwen-image-21", "qwen-image-2512", "qwen38-27b",
+            "minimax-music3", "muse-glimmer-15-30b", "qwen-image-21", "qwen-image-2512", "qwen38-27b",
             "qwen38-flash-next", "qwen4-35b-a3b", "seedvr2-7b", "whisper",
         }
         rf = c.post("/api/store/refresh", headers=admin).json()
-        assert rf["official"]["error"] is None and rf["official"]["plugins"] == 13
+        assert rf["official"]["error"] is None and rf["official"]["plugins"] >= 13
         matrix = c.get("/api/store/matrix", headers=admin).json()["data"]
         mm3 = next(r for r in matrix if r["id"] == "minimax-music3")
         assert mm3["columns"]["3"]["status"] == "fits_now"

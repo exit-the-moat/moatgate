@@ -91,6 +91,7 @@ ALLOWED_ENV_PREFIXES: tuple[str, ...] = (
     "QWEN38_",
     "QWEN4_",
     "QWEN_",
+    "MUSE_",
     "INK_",
     "SERVE_",
     "DF2_",

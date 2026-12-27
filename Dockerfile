@@ -1,10 +1,10 @@
 # syntax=docker/dockerfile:1.7
 # Moatgate image, multi-stage (plan section 7).
 #
-#   docker build --target fake -t moatgate:fake .     # slim fake-mode image (no cards): UI + control plane
-#   docker build --target tt   -t moatgate:tt   .     # card image: TODO, needs the tt-metal base (phase 1a)
+#   docker build --target fake -t moatgate:fake .                # slim fake-mode image (no cards): UI + control plane
+#   podman build --format docker --target tt -t moatgate:tt .    # Tenstorrent Blackhole card image (tt-metal base)
 #
-# The default target (last stage) is `fake` until the tt-metal runtime layer exists.
+# The default target (last stage) is `fake`; pass `--target tt` for real Tenstorrent hardware.
 # Weights, caches, plugins, DB and logs never go into the image: everything with state lives on /data.
 
 ARG PYTHON_IMAGE=python:3.12-slim-bookworm

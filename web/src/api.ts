@@ -102,6 +102,8 @@ export interface Topology {
   cpu_threads: number | "unmeasured";
   load_min: { cold: number | null; warm: number | null };
   load_min_source: string | null;
+  model_names?: string[] | null;
+  models?: string[] | null;
 }
 export interface PluginInfo {
   id: string;

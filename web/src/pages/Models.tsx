@@ -174,7 +174,7 @@ export default function Models({ state }: { state: StateInfo }) {
               <span className="label amber">
                 {w.state === "downloaded" ? (w.licence_accepted ? "Downloaded" : "On disk · accept licence") : "Before you download"}
               </span>
-              <h2>{w.repo}</h2>
+              <h2 style={{ overflowWrap: "anywhere" }}>{w.repo}</h2>
               <dl className="kv">
                 <dt>Source</dt><dd><a href={`https://huggingface.co/${w.repo}`} target="_blank" rel="noreferrer">huggingface.co/{w.repo}</a></dd>
                 <dt>Revision</dt><dd>{w.revision}</dd>

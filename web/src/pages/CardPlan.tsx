@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { api, Assignment, Inventory, MODALITY_LABEL, Plan, PluginInfo, StateInfo, SuggestedPreset, Validation } from "../api";
+import { api, Assignment, Inventory, MODALITY_LABEL, Plan, PluginInfo, StateInfo, SuggestedPreset, Topology, Validation } from "../api";
 import { go, usePoll } from "../App";
 
 function keyOf(a: Assignment) {
@@ -25,8 +25,23 @@ function connected(inv: Inventory, cards: number[]): boolean {
   return seen.size === set.size;
 }
 
-/** Card sets of size n that contain `anchor`, contiguous first, then all connected subsets of enabled cards. */
-function candidateSets(inv: Inventory, n: number, anchor: number, linked: boolean): number[][] {
+function internalLinkScore(inv: Inventory, cards: number[]): number {
+  const set = new Set(cards);
+  let score = 0;
+  for (const l of inv.links) {
+    if (set.has(l.a) && set.has(l.b)) {
+      score += l.channels ?? 1;
+    }
+  }
+  return score;
+}
+
+function isContiguous(cards: number[]): boolean {
+  return cards.every((x, i) => i === 0 || x === cards[i - 1] + 1);
+}
+
+/** Card sets of size n containing `anchor`, preferring unoccupied sets, then highest link count/channels, then contiguous. */
+function candidateSets(inv: Inventory, n: number, anchor: number, linked: boolean, occupied?: Set<number>): number[][] {
   const all = inv.cards.filter((c) => c.enabled).map((c) => c.index);
   if (!all.includes(anchor) || all.length < n) return [];
   const seen = new Set<string>();
@@ -52,6 +67,22 @@ function candidateSets(inv: Inventory, n: number, anchor: number, linked: boolea
     for (let i = idx; i < rest.length; i++) comb(i + 1, [...cur, rest[i]]);
   }
   comb(0, [anchor]);
+  const occ = occupied ?? new Set<number>();
+  out.sort((a, b) => {
+    const ovA = a.filter((c) => occ.has(c)).length;
+    const ovB = b.filter((c) => occ.has(c)).length;
+    if (ovA !== ovB) return ovA - ovB;
+    const lsA = internalLinkScore(inv, a);
+    const lsB = internalLinkScore(inv, b);
+    if (lsA !== lsB) return lsB - lsA;
+    const cA = isContiguous(a) ? 1 : 0;
+    const cB = isContiguous(b) ? 1 : 0;
+    if (cA !== cB) return cB - cA;
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      if (a[i] !== b[i]) return a[i] - b[i];
+    }
+    return 0;
+  });
   return out;
 }
 
@@ -68,7 +99,7 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   const presets = usePoll<{ data: Plan[] }>("/api/plans", 0);
   const suggested = usePoll<{ data: SuggestedPreset[] }>(`/api/plans/suggested?reserve_free=${leaveOneFree ? 1 : 0}`, 8000);
   const tel = usePoll<{ cards: { index: number; temp_c: number | null; power_w: number | null; busy: boolean }[]; prefix_routing?: { hits: number; misses: number; hit_rate: number } }>("/api/telemetry", 4000);
-  const models = usePoll<{ names: { plugin: string; weights_ready: boolean }[] }>("/api/models", 5000);
+  const models = usePoll<{ weights: { repo: string; state: string }[]; names: { name: string; plugin: string; weights_ready: boolean }[] }>("/api/models", 5000);
   const [draft, setDraft] = useState<Plan>(() => state.current_plan ?? state.last_plan ?? { name: "unsaved plan", assignments: [] });
   const [dirty, setDirty] = useState(false);
   const [showAllSuggested, setShowAllSuggested] = useState(false);
@@ -103,6 +134,20 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     const rows = models.data?.names.filter((n) => n.plugin === pid) ?? [];
     return rows.length === 0 ? true : rows.some((n) => n.weights_ready);
   };
+  const topoWeightsReady = (p: PluginInfo, t: Topology) => {
+    const names = models.data?.names ?? [];
+    if (t.model_names && t.model_names.length > 0) {
+      const rows = names.filter((n) => n.plugin === p.id && t.model_names!.includes(n.name));
+      if (rows.length > 0) return rows.some((n) => n.weights_ready);
+    }
+    return false;
+  };
+  const topoDownloaded = (p: PluginInfo, t: Topology) => {
+    const weights = models.data?.weights ?? [];
+    const repos = t.models && t.models.length > 0 ? t.models : p.models.map((m) => m.repo);
+    if (repos.length === 0) return true;
+    return repos.every((repo) => weights.some((w) => w.repo === repo && w.state === "downloaded"));
+  };
   const filteredPlugins = useMemo(() => {
     if (modFilter === "all") return plugins;
     if (modFilter === "audio") return plugins.filter((p) => ["tts", "stt", "music"].includes(p.modality));
@@ -124,12 +169,21 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     if (!p) return;
     let a: Assignment | null = null;
     if (card === null) {
-      const t = p.topologies.find((x) => x.cards === 0);
-      if (!t) return setMsg(`${p.display_name} needs a card; drop it on a card.`);
+      const cpuTopos = p.topologies.filter((x) => x.cards === 0);
+      if (!cpuTopos.length) return setMsg(`${p.display_name} needs a card; drop it on a card.`);
+      const t =
+        cpuTopos.find((x) => topoWeightsReady(p, x)) ??
+        cpuTopos.find((x) => topoDownloaded(p, x)) ??
+        cpuTopos[0];
       a = { plugin: pid, topology: t.name, cards: [] };
     } else {
+      const cardInfo = inv.cards.find((c) => c.index === card);
+      if (cardInfo && !cardInfo.enabled) {
+        return setMsg(`Card ${card} is kept free. Click Re-enable to place workloads on it.`);
+      }
+      const occupied = new Set(draft.assignments.flatMap((x) => x.cards));
       for (const t of [...p.topologies].filter((x) => x.cards > 0).sort((x, y) => x.cards - y.cards)) {
-        const sets = candidateSets(inv, t.cards, card, t.links === "required");
+        const sets = candidateSets(inv, t.cards, card, t.links === "required", occupied);
         if (sets.length) {
           a = { plugin: pid, topology: t.name, cards: sets[0] };
           break;
@@ -146,20 +200,29 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   }
 
   function changeTopology(a: Assignment, name: string) {
+    setMsg(null);
     const p = pluginById[a.plugin];
     const t = p.topologies.find((x) => x.name === name)!;
     let cards: number[] = [];
     if (t.cards > 0) {
       const anchor = a.cards[0] ?? 0;
-      const sets = candidateSets(inv, t.cards, anchor, t.links === "required").concat(
-        candidateSets(inv, t.cards, anchor + t.cards - 1, t.links === "required"),
-      );
+      const otherOccupied = new Set(draft.assignments.filter((x) => x !== a).flatMap((x) => x.cards));
+      const sets = candidateSets(inv, t.cards, anchor, t.links === "required", otherOccupied);
       if (!sets.length) return setMsg(`No ${t.cards} ${t.links === "required" ? "linked " : ""}cards around card ${anchor}.`);
       cards = sets[0];
     }
     const taken = new Set(cards);
     const rest = draft.assignments.filter((x) => x !== a && !x.cards.some((c) => taken.has(c)));
     setDraft({ ...draft, assignments: [...rest, { ...a, topology: name, cards }] });
+    setDirty(true);
+    setPresetId(null);
+  }
+
+  function changeCards(a: Assignment, cards: number[]) {
+    setMsg(null);
+    const taken = new Set(cards);
+    const rest = draft.assignments.filter((x) => x !== a && !x.cards.some((c) => taken.has(c)));
+    setDraft({ ...draft, assignments: [...rest, { ...a, cards }] });
     setDirty(true);
     setPresetId(null);
   }
@@ -188,17 +251,27 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
   async function savePreset() {
     const name = window.prompt("Preset name", draft.name !== "unsaved plan" ? draft.name : "");
     if (!name) return;
-    const saved = await api<Plan>("/api/plans", { body: { ...draft, id: null, name } });
-    setDraft(saved);
-    setPresetId(saved.id ?? null);
-    presets.reload();
+    setMsg(null);
+    try {
+      const saved = await api<Plan>("/api/plans", { body: { ...draft, id: null, name } });
+      setDraft(saved);
+      setPresetId(saved.id ?? null);
+      presets.reload();
+    } catch (e) {
+      setMsg((e as Error).message);
+    }
   }
 
   async function deletePreset() {
     if (!presetId || !window.confirm("Delete this preset? Running workloads are not affected.")) return;
-    await api(`/api/plans/${presetId}`, { method: "DELETE" });
-    setPresetId(null);
-    presets.reload();
+    setMsg(null);
+    try {
+      await api(`/api/plans/${presetId}`, { method: "DELETE" });
+      setPresetId(null);
+      presets.reload();
+    } catch (e) {
+      setMsg((e as Error).message);
+    }
   }
 
   async function toggleCardDisabled(cardIdx: number) {
@@ -267,13 +340,25 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
       slots.push(
         <button
           key={`empty${c.index}`}
-          className={`slot empty ${dragOver === `c${c.index}` ? "target" : ""}`}
-          onClick={() => selected && place(selected, c.index)}
-          aria-label={`Card ${c.index}: empty${selected ? `, place ${pluginById[selected]?.display_name}` : ""}`}
-          {...dropProps(`c${c.index}`, c.index)}
+          className={`slot empty ${c.enabled && dragOver === `c${c.index}` ? "target" : ""}`}
+          disabled={!c.enabled}
+          style={!c.enabled ? { opacity: 0.55, cursor: "not-allowed" } : undefined}
+          onClick={() => c.enabled && selected && place(selected, c.index)}
+          aria-label={
+            !c.enabled
+              ? `Card ${c.index}: kept free`
+              : `Card ${c.index}: empty${selected ? `, place ${pluginById[selected]?.display_name}` : ""}`
+          }
+          {...(c.enabled ? dropProps(`c${c.index}`, c.index) : {})}
         >
           <span className="label">Card {c.index}{!c.enabled ? " (kept free)" : ""}</span>
-          <span>{selected ? `Place ${pluginById[selected]?.display_name} here` : "Empty · drop a workload here"}</span>
+          <span>
+            {!c.enabled
+              ? "Kept free · click Re-enable above to use"
+              : selected
+                ? `Place ${pluginById[selected]?.display_name} here`
+                : "Empty · drop a workload here"}
+          </span>
         </button>,
       );
       continue;
@@ -283,6 +368,17 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
     if (contiguous && c.index !== sorted[0]) continue;
     const p = pluginById[a.plugin];
     const inst = instanceFor(a);
+    const topo = p?.topologies.find((t) => t.name === a.topology);
+    const otherOccupied = new Set(draft.assignments.filter((x) => x !== a).flatMap((x) => x.cards));
+    const cardOptions =
+      topo && topo.cards > 1
+        ? (() => {
+            const cands = candidateSets(inv, topo.cards, sorted[0], topo.links === "required", otherOccupied);
+            const curKey = sorted.join(",");
+            if (!cands.some((s) => s.join(",") === curKey)) cands.unshift(sorted);
+            return cands;
+          })()
+        : [];
     slots.push(
       <WorkBlock
         key={`w${c.index}`}
@@ -291,6 +387,9 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
         inst={inst}
         span={contiguous ? sorted.length : 1}
         partOf={contiguous ? null : sorted}
+        cardOptions={cardOptions}
+        otherOccupied={otherOccupied}
+        onCards={(cards) => changeCards(a, cards)}
         onTopology={(t) => changeTopology(a, t)}
         onRemove={() => remove(a)}
         drop={dropProps(`c${c.index}`, c.index)}
@@ -472,13 +571,41 @@ export default function CardPlan({ state, reload }: { state: StateInfo; reload: 
             {cpuAssignments.map((a) => {
               const p = pluginById[a.plugin];
               const inst = instanceFor(a);
+              const cpuTopos = p?.topologies.filter((t) => t.cards === 0) ?? [];
               return (
                 <div key={keyOf(a)} className="row" style={{ justifyContent: "space-between" }}>
                   <div className="col" style={{ gap: 2 }}>
                     <strong>{p?.display_name ?? a.plugin}</strong>
                     <span className="small muted">{p ? MODALITY_LABEL[p.modality] : ""} · {stateText(inst)}</span>
                   </div>
-                  <button className="btn btn-small" onClick={() => remove(a)} aria-label={`Remove ${p?.display_name}`}>Remove</button>
+                  <div className="row" style={{ gap: 8 }}>
+                    {cpuTopos.length > 1 && (
+                      <label className="field" style={{ flexDirection: "row", alignItems: "center", gap: 6 }} onClick={(e) => e.stopPropagation()}>
+                        <span>Topology</span>
+                        <select
+                          value={a.topology}
+                          onChange={(e) => changeTopology(a, e.target.value)}
+                          style={{ width: "auto", minHeight: 34, padding: "4px 10px" }}
+                        >
+                          {cpuTopos.map((t) => (
+                            <option key={t.name} value={t.name}>
+                              {t.name} · CPU
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                    <button
+                      className="btn btn-small"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        remove(a);
+                      }}
+                      aria-label={`Remove ${p?.display_name}`}
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </div>
               );
             })}
@@ -589,6 +716,9 @@ function WorkBlock(props: {
   inst?: { state: string; phase: string; progress: number };
   span: number;
   partOf: number[] | null;
+  cardOptions: number[][];
+  otherOccupied: Set<number>;
+  onCards: (cards: number[]) => void;
   onTopology: (t: string) => void;
   onRemove: () => void;
   drop: object;
@@ -596,6 +726,7 @@ function WorkBlock(props: {
 }) {
   const { a, p, inst } = props;
   const topo = p?.topologies.find((t) => t.name === a.topology);
+  const curCardsKey = [...a.cards].sort((x, y) => x - y).join(",");
   return (
     <div
       className={`slot work ${inst ? "" : "pending"}`}
@@ -619,6 +750,25 @@ function WorkBlock(props: {
                 {t.links === "required" ? " (linked)" : ""}
               </option>
             ))}
+          </select>
+        </label>
+      )}
+      {props.cardOptions.length > 1 && (
+        <label className="field">
+          Cards
+          <select
+            value={curCardsKey}
+            onChange={(e) => props.onCards(e.target.value.split(",").map((x) => Number(x)))}
+          >
+            {props.cardOptions.map((s) => {
+              const k = s.join(",");
+              const busy = s.some((c) => props.otherOccupied.has(c));
+              return (
+                <option key={k} value={k}>
+                  cards {s.join(" + ")}{busy ? " (replaces occupied)" : ""}
+                </option>
+              );
+            })}
           </select>
         </label>
       )}

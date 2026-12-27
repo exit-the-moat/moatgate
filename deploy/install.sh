@@ -4,32 +4,44 @@
 #   - writes the Quadlet unit (podman) or compose.yaml + .env (docker), with the image pinned by digest;
 #   - installs the update helper (moatgate-helper.sh + systemd path/service units).
 #
-#   sudo deploy/install.sh --engine podman|docker --data /srv/moatgate --digest sha256:<...> \
+#   sudo deploy/install.sh --engine podman|docker --data /srv/moatgate \
+#        (--digest sha256:<...> | --image <ref> | --local-build) \
 #        [--port 8090] [--compose-dir /opt/moatgate] [--index-url URL] [--pubkey FILE] [--dry-run]
 #
+# Set MOATGATE_IMAGE (e.g. MOATGATE_IMAGE=localhost/moatgate:tt) or pass --image / --local-build to use a
+# locally built image instead of a published GHCR digest.
 # Nothing is pulled or started; the last lines print the commands to start it. --dry-run prints what would be
 # written without touching the host.
 set -euo pipefail
-ENGINE=""; DATA=""; DIGEST=""; PORT=8090; COMPOSE_DIR=/opt/moatgate; INDEX_URL=""; PUBKEY=""; DRY=0
+ENGINE=""; DATA=""; DIGEST=""; IMAGE="${MOATGATE_IMAGE:-}"; LOCAL_BUILD=0
+PORT=8090; COMPOSE_DIR=/opt/moatgate; INDEX_URL=""; PUBKEY=""; DRY=0
 HERE="$(cd "$(dirname "$0")" && pwd)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --engine) ENGINE="$2"; shift 2;;
     --data) DATA="$2"; shift 2;;
     --digest) DIGEST="$2"; shift 2;;
+    --image) IMAGE="$2"; shift 2;;
+    --local-build) LOCAL_BUILD=1; shift;;
     --port) PORT="$2"; shift 2;;
     --compose-dir) COMPOSE_DIR="$2"; shift 2;;
     --index-url) INDEX_URL="$2"; shift 2;;
     --pubkey) PUBKEY="$2"; shift 2;;
     --dry-run) DRY=1; shift;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0;;
+    -h|--help) sed -n '2,15p' "$0"; exit 0;;
     *) echo "unknown argument $1" >&2; exit 2;;
   esac
 done
 case "$ENGINE" in podman|docker) ;; *) echo "--engine podman|docker is required" >&2; exit 2;; esac
 [ -n "$DATA" ] || { echo "--data is required (a folder on a fast disk, e.g. the NVMe)" >&2; exit 2; }
-[ -n "$DIGEST" ] || { echo "--digest sha256:... is required (the image is always pinned by digest)" >&2; exit 2; }
-IMAGE="ghcr.io/exit-the-moat/moatgate@$DIGEST"
+if [ "$LOCAL_BUILD" = 1 ]; then
+  IMAGE="${IMAGE:-localhost/moatgate:tt}"
+elif [ -n "$DIGEST" ]; then
+  IMAGE="ghcr.io/exit-the-moat/moatgate@$DIGEST"
+elif [ -z "$IMAGE" ]; then
+  echo "one of --digest sha256:..., --image <ref> (or MOATGATE_IMAGE), or --local-build is required" >&2
+  exit 2
+fi
 
 say() { echo "[install] $*"; }
 put() {  # put <path> <mode>  (content on stdin)
@@ -62,6 +74,19 @@ if [ "$DRY" != 1 ]; then
   chmod 700 /var/lib/moatgate-helper /run/moatgate-helper
 fi
 
+if [ "$LOCAL_BUILD" = 1 ]; then
+  if [ "$DRY" = 1 ]; then
+    say "would build local card image $IMAGE from $HERE/.."
+  else
+    say "building local card image $IMAGE (--target tt)..."
+    if [ "$ENGINE" = podman ]; then
+      podman build --format docker --target tt -t "$IMAGE" "$HERE/.."
+    else
+      docker build --target tt -t "$IMAGE" "$HERE/.."
+    fi
+  fi
+fi
+
 # ---- the unit
 if [ "$ENGINE" = podman ]; then
   sed -e "s|^Image=.*|Image=$IMAGE|" -e "s|^Volume=/srv/moatgate:/data|Volume=$DATA:/data|" \
@@ -76,7 +101,7 @@ else
       echo "    devices: []                                   # no cards found at install time"
     fi
     sed -n '/^    volumes:/,$p' "$HERE/docker/compose.yaml"; } | put "$COMPOSE_DIR/compose.yaml" 0644
-  printf 'MOATGATE_IMAGE=%s\nMOATGATE_DATA=%s\nMOATGATE_PORT=%s\nTT_DEVICE_GID=%s\nMOATGATE_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12\n' "$IMAGE" "$DATA" "$PORT" "$GID" \
+  printf 'MOATGATE_IMAGE=%s\nMOATGATE_DATA=%s\nMOATGATE_BIND=127.0.0.1:%s\nMOATGATE_PORT=%s\nMOATGATE_CARD_LINKS=%s\nTT_DEVICE_GID=%s\nMOATGATE_TRUSTED_PROXIES=127.0.0.1,::1,172.16.0.0/12\n' "$IMAGE" "$DATA" "$PORT" "$PORT" "${MOATGATE_CARD_LINKS:-}" "$GID" \
     | put "$COMPOSE_DIR/.env" 0600
 fi
 

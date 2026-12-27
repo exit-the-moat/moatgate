@@ -619,7 +619,7 @@ def test_h2_01_operator_env_prefixes_survive_and_secrets_stripped(monkeypatch):
         "H3IMG_WORK_DIR": "/opt/h3img",
         "MM3_WORK_DIR": "/opt/mm3",
         "SEEDVR2_WORK_DIR": "/opt/seedvr2",
-        "QWEN4_DIR": "/opt/qwen4",
+        "QWEN4_DIR": "/opt/models/qwen4",
         "QWEN_CACHE": "/var/cache/qwen",
         "INK_LMH_AF": "64",
         "SERVE_MAX_CTX": "auto",

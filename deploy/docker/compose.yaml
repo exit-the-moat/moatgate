@@ -8,9 +8,8 @@ services:
     init: true                                    # tini as PID 1 (signal forwarding to runners)
     restart: unless-stopped
     stop_grace_period: 150s                       # clean mesh close needs time (serve.sh waits 120 s)
-    devices:                                      # one entry per card; install.sh writes the list it finds
-      - /dev/tenstorrent/0:/dev/tenstorrent/0
-      - /dev/tenstorrent/1:/dev/tenstorrent/1
+    devices:                                      # mount all Tenstorrent cards
+      - /dev/tenstorrent:/dev/tenstorrent
     volumes:
       - /dev/hugepages-1G:/dev/hugepages-1G
       - ${MOATGATE_DATA:?set in .env}:/data
@@ -24,9 +23,10 @@ services:
     group_add:
       - ${TT_DEVICE_GID:-0}                       # gid of /dev/tenstorrent/* on this host
     ports:
-      - "127.0.0.1:${MOATGATE_PORT:-8090}:8090" # localhost by default; expose via the host's reverse proxy
+      - "${MOATGATE_BIND:-127.0.0.1:8090}:8090"   # localhost by default; set MOATGATE_BIND=0.0.0.0:8090 for LAN
     environment:
       MOATGATE_DATA: /data
+      MOATGATE_CARD_LINKS: ${MOATGATE_CARD_LINKS:-}
       MOATGATE_TRUSTED_PROXIES: ${MOATGATE_TRUSTED_PROXIES:-127.0.0.1,::1,172.16.0.0/12}
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8090/api/health"]

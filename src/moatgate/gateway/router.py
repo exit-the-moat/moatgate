@@ -53,6 +53,7 @@ class Gateway:
         self.http = httpx.AsyncClient(timeout=httpx.Timeout(connect=5.0, read=None, write=60.0, pool=None))
         self._rr: dict[str, int] = {}
         self._conv_owner: dict[str, dict[str, str]] = {}
+        self._sys_owners: dict[str, dict[str, set[str]]] = {}
         self._prefix_owner = self._conv_owner
         self._inflight_tokens: dict[str, int] = {}
         self._assigned_convs: dict[str, int] = {}
@@ -68,6 +69,14 @@ class Gateway:
             stale = [ck for ck, ik in owners.items() if ik == inst_key]
             for ck in stale:
                 owners.pop(ck, None)
+        for sys_map in self._sys_owners.values():
+            empty = []
+            for sk, keys in sys_map.items():
+                keys.discard(inst_key)
+                if not keys:
+                    empty.append(sk)
+            for sk in empty:
+                sys_map.pop(sk, None)
 
     def prefix_stats(self) -> dict:
         total = self.prefix_hits + self.prefix_misses
@@ -138,6 +147,7 @@ class Gateway:
         conv_key = hashlib.sha1(conv_raw.encode("utf-8", errors="ignore")).hexdigest()[:16] if conv_raw else None
         return {
             "sys_key": sys_key,
+            "sys_chars": len(sys_raw),
             "conv_key": conv_key,
             "est_tokens": max(1, total_chars // 4) if total_chars > 0 else 0,
         }
@@ -331,7 +341,12 @@ class Gateway:
             return None
 
         conv_key = (route_info or {}).get("conv_key") or prefix_key
+        sys_key = (route_info or {}).get("sys_key")
+        sys_chars = int((route_info or {}).get("sys_chars") or 0)
+        # Only track/match shared system-prompt prefixes that are long enough to benefit KV-cache reuse.
+        use_sys_key = sys_key if (sys_key and sys_chars >= 256) else None
         owners = self._conv_owner.setdefault(name, {})
+        sys_owners = self._sys_owners.setdefault(name, {})
         by_key = {i.key: i for i in ready}
 
         if conv_key:
@@ -345,8 +360,8 @@ class Gateway:
             if preferred_key:
                 self._assigned_convs[preferred_key] = max(0, self._assigned_convs.get(preferred_key, 1) - 1)
                 owners.pop(conv_key, None)
-            if len(ready) > 1:
-                self.prefix_misses += 1
+
+        warm_sys_keys = (sys_owners.get(use_sys_key, set()) & set(by_key.keys())) if use_sys_key else set()
 
         n = self._rr.get(name, 0)
         self._rr[name] = n + 1
@@ -357,9 +372,16 @@ class Gateway:
                 pair[1].inflight + pair[1].waiting,
                 self._inflight_tokens.get(pair[1].key, 0),
                 self._assigned_convs.get(pair[1].key, 0),
+                0 if pair[1].key in warm_sys_keys else 1,
                 (pair[0] - n) % k_len,
             ),
         )
+
+        if len(ready) > 1 and (conv_key or use_sys_key):
+            if chosen.key in warm_sys_keys:
+                self.prefix_hits += 1
+            else:
+                self.prefix_misses += 1
 
         if conv_key:
             while len(owners) >= 2048:
@@ -368,6 +390,10 @@ class Gateway:
                 self._assigned_convs[old_inst_key] = max(0, self._assigned_convs.get(old_inst_key, 1) - 1)
             owners[conv_key] = chosen.key
             self._assigned_convs[chosen.key] = self._assigned_convs.get(chosen.key, 0) + 1
+        if use_sys_key:
+            while len(sys_owners) >= 1024 and use_sys_key not in sys_owners:
+                sys_owners.pop(next(iter(sys_owners)), None)
+            sys_owners.setdefault(use_sys_key, set()).add(chosen.key)
         return chosen
 
     # ------------------------------------------------------------------ admission

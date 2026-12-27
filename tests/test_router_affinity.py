@@ -113,3 +113,32 @@ def test_active_token_pressure_and_failover():
     p1.accepting = False
     rebound = gw.pick("qwen4-35b-a3b", route_info=heavy)
     assert rebound.key == other.key
+
+
+def test_shared_long_system_prompt_prefix_hits_and_steering():
+    gw, _ = _make_gateway("muse@0", "muse@1", "muse@2")
+    long_sys_a = "A" * 1500
+    long_sys_b = "B" * 1500
+    long_sys_c = "C" * 1500
+
+    # Warm each of the 3 replicas with a distinct long system prompt.
+    pa = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_a}, {"role": "user", "content": "q1"}]))
+    pb = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_b}, {"role": "user", "content": "q2"}]))
+    pc = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_c}, {"role": "user", "content": "q3"}]))
+    assert len({pa.key, pb.key, pc.key}) == 3
+    assert gw.prefix_hits == 0 and gw.prefix_misses == 3
+
+    # Independent single-turn requests sharing long_sys_a/b/c steer to their warm replica and record prefix hits.
+    p_a2 = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_a}, {"role": "user", "content": "different question a"}]))
+    p_b2 = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_b}, {"role": "user", "content": "different question b"}]))
+    p_c2 = gw.pick("muse", route_info=Gateway.context_route_info([{"role": "system", "content": long_sys_c}, {"role": "user", "content": "different question c"}]))
+    assert p_a2.key == pa.key
+    assert p_b2.key == pb.key
+    assert p_c2.key == pc.key
+    assert gw.prefix_hits == 3 and gw.prefix_misses == 3
+
+    # Cleanup removes stopped replica from sys_owners as well.
+    gw.cleanup_instance(pa.key)
+    for sys_map in gw._sys_owners.values():
+        for keys in sys_map.values():
+            assert pa.key not in keys
