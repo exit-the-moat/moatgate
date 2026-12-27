@@ -153,19 +153,26 @@ class HttpBridgeAdapter:
             popen_kw["start_new_session"] = True
         self.proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **popen_kw)
 
+        last_activity = [time.monotonic()]
+
         def _pump_logs():
             assert self.proc and self.proc.stdout
             for line in self.proc.stdout:
                 txt = line.rstrip()
                 if txt:
+                    last_activity[0] = time.monotonic()
                     r.log(txt)
 
         threading.Thread(target=_pump_logs, daemon=True).start()
 
-        deadline = time.monotonic() + self.startup_timeout_s
+        t_start = time.monotonic()
+        hard_deadline = t_start + max(self.startup_timeout_s * 4.0, 2400.0)
         r.phase("loading", 0.25, "waiting for upstream server health")
         with httpx.Client(timeout=2.0) as hc:
-            while time.monotonic() < deadline and not self._stop_requested:
+            while not self._stop_requested:
+                now = time.monotonic()
+                if now >= hard_deadline or (now - last_activity[0]) >= self.startup_timeout_s:
+                    break
                 if self.proc.poll() is not None:
                     raise RuntimeError(f"upstream backend exited early with code {self.proc.returncode}")
                 for hp in self.health_paths:
@@ -186,7 +193,10 @@ class HttpBridgeAdapter:
                     except Exception:  # noqa: BLE001
                         pass
                 time.sleep(0.5)
-        raise RuntimeError(f"upstream backend timed out after {self.startup_timeout_s}s")
+        raise RuntimeError(
+            f"upstream backend timed out after {int(time.monotonic() - t_start)}s "
+            f"(idle {int(time.monotonic() - last_activity[0])}s, limit {self.startup_timeout_s}s)"
+        )
 
     def stop_backend(self) -> None:
         self._stop_requested = True
