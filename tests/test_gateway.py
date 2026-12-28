@@ -315,3 +315,85 @@ def test_topology_serves_its_own_model_names(loaded, admin):
     assert r.status_code == 503
     inst = loaded.app.state.core.controller.instances_for_model("fakestt")[0]
     assert inst.model_names == ["fakestt"]
+
+
+def test_anthropic_effort_alone_does_not_enable_thinking():
+    """Claude Code sends output_config.effort even with thinking off; only `thinking` turns reasoning on."""
+    from types import SimpleNamespace
+
+    from moatgate.gateway.anthropic_api import to_openai
+
+    t = SimpleNamespace(name="m", plugin=SimpleNamespace(manifest=SimpleNamespace(vision=False, tool_parser="qwen3")))
+    base = {"model": "m", "max_tokens": 10, "messages": [{"role": "user", "content": "x"}]}
+    for extra, want in (({"output_config": {"effort": "high"}}, False),
+                        ({"output_config": {"effort": "medium"}}, False),
+                        ({"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}}, False),
+                        ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "high"}}, True),
+                        ({"thinking": {"type": "enabled", "budget_tokens": 1024}}, True),
+                        ({"thinking": {"type": "adaptive"}, "output_config": {"effort": "low"}}, False)):
+        req, ctx = to_openai({**base, **extra}, t, [])
+        assert ctx["thinking"] is want, extra
+        assert req["chat_template_kwargs"] == {"enable_thinking": want}, extra
+    req, ctx = to_openai(base, t, [])
+    assert ctx["thinking"] is False and "chat_template_kwargs" not in req
+
+
+
+def test_anthropic_stream_runner_native_tool_calls():
+    """A runner that parses tool calls itself (tool_parser: none) streams OpenAI delta.tool_calls: they must
+    become Anthropic tool_use blocks (stop_reason tool_use), after the thinking/text blocks."""
+    import asyncio
+    from types import SimpleNamespace
+
+    from moatgate.gateway.anthropic_api import stream_messages
+
+    def chunk(delta, fin=None):
+        return "data: " + json.dumps({"choices": [{"index": 0, "delta": delta, "finish_reason": fin}]})
+
+    lines = [chunk({"role": "assistant", "content": ""}), chunk({"reasoning_content": "Read it."}),
+             chunk({"content": "Opening."}),
+             chunk({"tool_calls": [{"index": 0, "id": "call_a", "type": "function",
+                                    "function": {"name": "Read", "arguments": ""}}]}),
+             chunk({"tool_calls": [{"index": 0, "function": {"arguments": "{\"file_path\": "}}]}),
+             chunk({"tool_calls": [{"index": 0, "function": {"arguments": "\"README.md\"}"}}]}),
+             chunk({"tool_calls": [{"index": 1, "id": "call_b", "type": "function",
+                                    "function": {"name": "Bash", "arguments": "{\"command\": \"ls\"}"}}]}),
+             chunk({}, "tool_calls"), "data: [DONE]"]
+
+    class _Resp:
+        status_code = 200
+
+        async def aiter_lines(self):
+            for x in lines:
+                yield x
+
+        async def aclose(self):
+            pass
+
+    class _Http:
+        def build_request(self, *a, **k):
+            return None
+
+        async def send(self, req, stream=False):
+            return _Resp()
+
+    g = SimpleNamespace(http=_Http(), release=lambda inst, est_tokens=0: None)
+    t = SimpleNamespace(name="m", instance=SimpleNamespace(base_url="http://runner"))
+    ctx = {"stops": [], "parse_tools": False, "thinking": True}
+
+    async def run():
+        return [e async for e in stream_messages(g, t, {}, ctx)]
+
+    events = [json.loads(e.split("data: ", 1)[1]) for e in asyncio.run(run())]
+    starts = [e["content_block"] for e in events if e["type"] == "content_block_start"]
+    assert [b["type"] for b in starts] == ["thinking", "text", "tool_use", "tool_use"]
+    assert [b["name"] for b in starts[2:]] == ["Read", "Bash"]
+    stops = [e for e in events if e["type"] == "content_block_stop"]
+    assert len(stops) == len(starts)
+    args: dict[int, str] = {}
+    for e in events:
+        if e["type"] == "content_block_delta" and e["delta"]["type"] == "input_json_delta":
+            args[e["index"]] = args.get(e["index"], "") + e["delta"]["partial_json"]
+    assert [json.loads(v) for _, v in sorted(args.items())] == [{"file_path": "README.md"}, {"command": "ls"}]
+    md = [e for e in events if e["type"] == "message_delta"][0]
+    assert md["delta"]["stop_reason"] == "tool_use"

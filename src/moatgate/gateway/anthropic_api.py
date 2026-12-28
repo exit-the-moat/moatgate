@@ -176,12 +176,12 @@ def to_openai(body: dict, t: Target, warnings: list[str]) -> tuple[dict, dict]:
         raise APIError(400, "invalid_request_error", "'output_config' must be an object", param="output_config")
     oc = oc or {}
     effort = oc.get("effort")
+    # Thinking is on only when the client asks for it (Anthropic semantics): ``output_config.effort`` alone tunes
+    # how much the model spends, it does not turn thinking on (Claude Code sends effort even with thinking off).
     if th.get("type") in ("enabled", "adaptive", "between_tools"):
         ctx["thinking"] = True
     if effort == "low":
         ctx["thinking"] = False
-    elif effort and th.get("type") is None:
-        ctx["thinking"] = True
     if th or effort:
         req["chat_template_kwargs"] = {"enable_thinking": ctx["thinking"]}
         if th.get("budget_tokens"):
@@ -320,6 +320,7 @@ async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: 
     sw = StopWatcher(ctx["stops"])
     parser = StreamParser() if ctx["parse_tools"] else None
     tool_used = False
+    native_tools: dict[int, int] = {}  # runner-native delta.tool_calls index -> content block index
 
     def open_block(kind: str, block: dict) -> list[str]:
         evs = close_block()
@@ -399,6 +400,23 @@ async def stream_messages(g: Gateway, t: Target, req: dict, ctx: dict, request: 
                     if sw.hit is not None:
                         done = True  # stop sequence: stop reading (the runner is told by the closed connection)
                         break
+                for tcd in d.get("tool_calls") or []:  # a runner that parses tool calls itself
+                    if not isinstance(tcd, dict):
+                        continue
+                    fn = tcd.get("function") or {}
+                    ti = int(tcd.get("index", len(native_tools)))
+                    if ti in native_tools:
+                        if native_tools[ti] != state["idx"] or state["cur"] != "tool_use":
+                            continue  # late fragment for an already-closed block
+                    else:
+                        tool_used = True
+                        for e in open_block("tool_use", {"type": "tool_use", "id": _tool_id(),
+                                                         "name": fn.get("name") or "", "input": {}}):
+                            yield e
+                        native_tools[ti] = state["idx"]
+                    if fn.get("arguments"):
+                        yield _ev("content_block_delta", {"index": state["idx"], "delta": {
+                            "type": "input_json_delta", "partial_json": fn["arguments"]}})
                 if ch.get("finish_reason"):
                     finish = ch["finish_reason"]
         tail = sw.finish()
