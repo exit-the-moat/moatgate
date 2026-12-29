@@ -78,6 +78,7 @@ podman build --format docker --target tt -t moatgate:tt .
    `tt-smi` omits physical links on Blackhole):
 
 ```sh
+sudo mkdir -p /srv/moatgate && sudo chown -R 999:999 /srv/moatgate
 sudo podman run -d --name moatgate \
   --restart unless-stopped \
   --stop-timeout 150 \

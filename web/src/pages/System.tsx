@@ -299,14 +299,30 @@ export default function System({ state }: { state: StateInfo }) {
         <section className="side panel" aria-label="Telemetry history & licences">
           <h2>Licences &amp; recent samples</h2>
           {(licences.data?.notices ?? []).map((n: any) => (
-            <div key={n.plugin_id} className="row" style={{ justifyContent: "space-between", padding: "4px 0" }}>
+            <div key={n.plugin_id} className="row" style={{ justifyContent: "space-between", alignItems: "center", gap: 8, padding: "4px 0" }}>
               <div>
                 <strong className="small">{n.plugin_id}</strong>
                 <div className="tiny muted">{n.licence_name} · {n.hosted_service}</div>
               </div>
-              <span className={`badge ${n.operator_terms_accepted ? "teal" : n.hosted_service === "notice" ? "amber" : ""}`}>
-                {n.operator_terms_accepted ? "terms accepted" : n.only_me ? "admin only" : "review"}
-              </span>
+              <div className="row" style={{ gap: 6, alignItems: "center" }}>
+                <span className={`badge ${n.operator_terms_accepted ? "teal" : n.hosted_service === "notice" ? "amber" : ""}`}>
+                  {n.operator_terms_accepted ? "terms accepted" : n.only_me ? "admin only" : "review"}
+                </span>
+                {n.hosted_service === "notice" && !n.operator_terms_accepted && (
+                  <button
+                    className="btn tiny"
+                    title="Accept hosted-service operator terms to allow non-admin API keys"
+                    onClick={async () => {
+                      await api(`/api/licences/${encodeURIComponent(n.plugin_id)}/acknowledge`, {
+                        body: { only_me: false, operator_terms_accepted: true },
+                      });
+                      licences.reload();
+                    }}
+                  >
+                    Accept terms
+                  </button>
+                )}
+              </div>
             </div>
           ))}
           {(telHist.data?.data ?? []).length > 0 && (
