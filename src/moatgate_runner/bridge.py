@@ -141,7 +141,13 @@ class HttpBridgeAdapter:
                 except ValueError:
                     pass
             req = self._client.build_request("POST", self.backend_url + _route, content=raw_body, headers=headers)
-            resp = await self._client.send(req, stream=True)
+            try:
+                resp = await self._client.send(req, stream=True)
+            except httpx.ConnectError:
+                code = self.proc.poll() if self.proc is not None else None
+                msg = (f"backend process exited (code {code}); the instance is restarting or failed"
+                       if code is not None else "backend not reachable")
+                return JSONResponse({"error": {"message": msg, "type": "overloaded_error"}}, status_code=503)
             ct = resp.headers.get("content-type", "application/json")
             if stream_mode or "event-stream" in ct or "audio/" in ct or "octet-stream" in ct:
                 async def _gen():
@@ -192,6 +198,7 @@ class HttpBridgeAdapter:
                     r.log(txt)
 
         threading.Thread(target=_pump_logs, daemon=True).start()
+        threading.Thread(target=self._watch_backend, args=(r,), name="backend-watchdog", daemon=True).start()
 
         t_start = time.monotonic()
         hard_deadline = t_start + max(self.startup_timeout_s * 4.0, 2400.0)
@@ -227,6 +234,20 @@ class HttpBridgeAdapter:
             f"upstream backend timed out after {int(time.monotonic() - t_start)}s "
             f"(idle {int(time.monotonic() - last_activity[0])}s, limit {self.startup_timeout_s}s)"
         )
+
+    def _watch_backend(self, r: Runner) -> None:
+        """If the backend dies on its own (crash), fail the runner and exit so Moatgate stops routing to it."""
+        proc = self.proc
+        if proc is None:
+            return
+        rc = proc.wait()
+        if self._stop_requested or r._shutting_down or r._closed:
+            return
+        r.fail(f"backend process exited unexpectedly with code {rc}")
+        r.ready.clear()
+        r.mark_unclean()
+        if r._server is not None:
+            r._server.should_exit = True
 
     def stop_backend(self) -> None:
         with self._stop_lock:

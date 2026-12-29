@@ -305,3 +305,34 @@ def test_bug5_native_and_ttlogs_dirs_do_not_mark_cache_warm(tmp_path):
     (cdir / "bf4bf8_uni").mkdir()
     (cdir / "bf4bf8_uni" / "L00_gu.bin").write_bytes(b"weights")
     assert _has_warm_cache(cdir, fake=False) is True
+
+
+def test_backend_crash_watchdog_fails_runner_and_exits():
+    """A backend that dies on its own must fail the runner (no endless 500s from a dead port)."""
+    from moatgate_runner import Runner
+    from moatgate_runner.bridge import HttpBridgeAdapter
+
+    r = Runner("test-crash")
+    ad = HttpBridgeAdapter(r, cmd_env_var="UNUSED", stop_grace_s=0.1)
+    r.set_ready()
+
+    class _Srv:
+        should_exit = False
+
+    r._server = _Srv()
+
+    class _DeadProc:
+        returncode = 1
+
+        def wait(self, timeout=None):
+            return 1
+
+        def poll(self):
+            return 1
+
+    ad.proc = _DeadProc()
+    ad._watch_backend(r)
+    assert not r.ready.is_set()
+    assert r.state["phase"] == "failed"
+    assert r._unclean is True
+    assert r._server.should_exit is True
